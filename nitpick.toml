@@ -28,8 +28,9 @@ opt-flags     = ["-O2", "-S"]
 lld-flags     = ["-static"]
 
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
-# never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
-#   npkshader
+# never a git URL (BUILD_REFERENCE.md section 1). No module under `src/` imports another repository of this stack: the
+# checksum of the pipeline-cache file is wired in by the rendering integration (PORT-RINT-01), and `npkshader`'s late lavapipe
+# tests import this package, not the reverse. `npkrender-gpu` is built after it.
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.

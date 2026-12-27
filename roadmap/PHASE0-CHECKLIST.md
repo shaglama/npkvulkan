@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkvulkan` (skeleton commit `8c9b51593f14b2ca63fe440019fe382d2bb04d33`)
 - **Ecosystem Build Tier**: `Tier 1` (Linux-only)
-- **Scope**: `33` Work Packages | `12` Frozen Interface Ports | `26` Acceptance Gates
+- **Scope**: `31` Work Packages | `11` Frozen Interface Ports | `26` Acceptance Gates (`WP-VK-13`, `WP-VK-27` and `PORT-VK-06` moved to `npkrender-gpu`; their ids are not reused)
 
 ## Included Blueprints
 - `research/NPKVULKAN-MASTER-BLUEPRINT.md`
