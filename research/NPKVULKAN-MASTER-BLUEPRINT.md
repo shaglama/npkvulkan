@@ -9,14 +9,14 @@ Mandate: `safety > correctness > performance > all else` (`100% --extra-picky=no
 
 ## 1. Executive Mandate & Why `npkvulkan` Exists
 
-**`shaglama/npkvulkan`** (`NPKVulkan -- Vulkan Library in Nitpick`, initial commit `8c9b51593f14b2ca63fe440019fe382d2bb04d33`, `Apache-2.0`) is Nitpick's foundational GPU graphics and compute library. It powers **`npkrender-gui`** (as the primary hardware-accelerated 2D/UI backend for **`npkgui`** and **`nitpick-ide` / Anvil**) while exposing a clean, general-purpose, type-safe Vulkan 1.4 (with Vulkan 1.3 fallback) graphics, transfer, and compute API for future 3D, video (`VK_KHR_video_queue`), and scientific compute workloads.
+**`shaglama/npkvulkan`** (`NPKVulkan -- Vulkan Library in Nitpick`, initial commit `8c9b51593f14b2ca63fe440019fe382d2bb04d33`, `Apache-2.0`) is Nitpick's foundational GPU graphics and compute library. It powers **`npkrender-gui`** (as the primary hardware-accelerated 2D/UI backend for **`npkgui`** and **`nitpick-ide` / Anvil**) while exposing a clean, general-purpose, type-safe Vulkan 1.4 (with Vulkan 1.3 fallback) graphics, transfer, and compute API for future 3D, and scientific compute workloads, and the Vulkan Video decode and YCbCr sampler commands `npkvideo` is built on (`WP-VK-31`, `WP-VK-32`).
 
 Unlike Rust (`ash`, `vulkano`, `wgpu-hal`), Zig, or Go Vulkan bindings that link `libvulkan.so.1` and vendor Installable Client Drivers (`libvulkan_radeon.so`, `libvulkan_intel.so`, `libGLX_nvidia.so.0`, `libMali.so`) **directly into the application's address space**, Nitpick enforces **Decision `D-149` over `D-055`** (`nitpick/meta/specs/MODULE_REFERENCE.md` §5 and `lib/nbridge.npk`):
 
 1. **Zero In-Process C FFI (`D-149` Invariant)**: In Nitpick, foreign C/C++ vendor blobs **never** share an address space with the verified Nitpick Trusted Computing Base (TCB). Past an in-process FFI call, a GPU driver segfault, heap scribble, unbounded shader compiler `alloca`, or kernel-driver deadlock destroys the process before Nitpick's `failsafe` handler can execute.
 2. **Faults Arrive as Values (`NPKDRV03` Wire Bridge)**: `npkvulkan` splits cleanly into:
    - **95% Pure Verified Nitpick (`src/*.npk`, `--extra-picky=no-wildx`)**: Owns generation-counted handle registries, pure-Nitpick **SPIR-V 1.6** bytecode construction and §2.4 structural validation (zero C++ `glslang`/`shaderc`!), `O(1)` integer **Two-Level Segregated Fit (TLSF)** memory sub-allocation, **Render-Graph `Synchronization2`** automatic hazard and image-layout barrier synthesis, push-descriptor / descriptor-buffer state validation, and high-throughput command-stream batching, copied once per submit into a sealed `memfd_create` shared-memory arena (`Shm`).
-   - **5% Disposable Supervised Companion Driver (`driver/npkvk_drv.c`, `< 1,400` LOC C11 over `sdk/npkdrv.h`)**: Spawned and supervised via `nbridge::spawn_driver` (`CLONE_PIDFD`, `NPKDRV03` magic `0x4E504B4452563033`, `D-179` FNV-1a interface hash `0xCBF5DAE484222325`), dynamically loading `libvulkan.so.1` via `dlopen`/`vkGetInstanceProcAddr` in an unprivileged child process. If the vendor Vulkan ICD segfaults, leaks, violates wire bounds, or hangs in `vkAcquireNextImageKHR` / `vkQueueSubmit2` past `Duration:within`, `nbridge` kills the child via `pidfd` and returns a typed Nitpick error (`EDriverFault`, `EDriverDeadline`, `EDriverProtocol`, `EDriverError`) so `npkrender-gui` fails over seamlessly in `< 1` frame to **`npkrender-fb`**!
+   - **5% Disposable Supervised Companion Driver (`driver/npkvk_drv.c`, `< 1,400` LOC, and `driver/npkvk_video.c`, `< 900` LOC, C11 over `sdk/npkdrv.h`)**: Spawned and supervised via `nbridge::spawn_driver` (`CLONE_PIDFD`, `NPKDRV03` magic `0x4E504B4452563033`, `D-179` FNV-1a interface hash `0xCBF5DAE484222325`), dynamically loading `libvulkan.so.1` via `dlopen`/`vkGetInstanceProcAddr` in an unprivileged child process. If the vendor Vulkan ICD segfaults, leaks, violates wire bounds, or hangs in `vkAcquireNextImageKHR` / `vkQueueSubmit2` past `Duration:within`, `nbridge` kills the child via `pidfd` and returns a typed Nitpick error (`EDriverFault`, `EDriverDeadline`, `EDriverProtocol`, `EDriverError`) so `npkrender-gui` fails over seamlessly in `< 1` frame to **`npkrender-fb`**!
 3. **Sub-2% IPC Overhead via Batched Command Streams & Zero-Copy `DMA-BUF` Staging**: Drawing directly on Mesa Virtio-GPU **Venus** ([Mesa Venus Docs](https://docs.mesa3d.org/drivers/venus.html)) and on the per-dispatch IPC cost measured for browser WebGPU ([arXiv:2610.39761](https://arxiv.org/html/2610.39761v1)), `npkvulkan` never performs a synchronous IPC round-trip per draw or bind call. Recording encodes packed 8-byte-aligned opcodes into an ordinary Nitpick buffer (`0` syscalls during command recording); the generated `D-179` stub copies that batch into the sealed `Shm` region **once per frame**, when it is submitted, while vertex buffers, Slug 2026 curve/band texel buffers, and glyph/image staging arenas map zero-copy `VK_EXT_external_memory_dma_buf` pages exported via `SCM_RIGHTS` (or fall back to the already-mapped `NPKDRV03` `Shm` bulk region).
 
 ---
@@ -78,14 +78,17 @@ npkvulkan/
 │   ├── build_npk.sh                         # Compiles src/*.npk with npkc --extra-picky=no-wildx
 │   ├── verify_seed.sh                       # Runs Phase-0 seed -O0/-O2 ELF parity + SROA -> ikos-pp -> ikos-analyzer SAFE gate
 │   └── run_lavapipe_ci.sh                   # Headless Mesa Lavapipe Vulkan 1.4 golden-triangle, compute & fault-injection suite
-├── driver/                                  # Outside Nitpick TCB (D-149 disposable supervised process, <1,400 LOC C11)
+├── driver/                                  # Outside Nitpick TCB (D-149 disposable supervised process, C11)
 │   ├── vk_dispatch_min.h                    # Minimal zero-dependency Vulkan 1.3/1.4 function-pointer table (loaded via dlopen("libvulkan.so.1"))
 │   ├── npkvk_wire_abi.h                     # Shared packed command-stream opcodes & result codes matching src/contracts/wire_opcodes.npk
+│   ├── npkvk_video_abi.h                    # WP-VK-31: C side of video_opcodes.npk
+│   ├── npkvk_video.c                        # WP-VK-31: VK_KHR_video_decode_queue sessions, parameters & decode, <900 LOC
 │   └── npkvk_drv.c                          # sdk/npkdrv.h NPKDRV03 loop, handle table (u32 slot+gen -> Vk*), SCM_RIGHTS DMA-BUF export, bounded timeouts
 ├── src/                                     # 100% --extra-picky=no-wildx verified Nitpick TCB
 │   ├── contracts/
 │   │   ├── handles.npk                      # PORT-VK-01: Generation-counted handles (VkAdapterId, VkBufferId, VkImageId, VkSamplerId, VkPipelineId, VkSwapchainId)
 │   │   ├── types_limits.npk                 # PORT-VK-01: VkFormat, VkUsageFlags, VkStageFlags2, VkAccessFlags2, VkImageLayout, DeviceCaps, VkLimits
+│   │   ├── video_opcodes.npk                # WP-VK-31: Video & YCbCr opcodes 0x0500..0x05FF, VkVideoCaps
 │   │   └── wire_opcodes.npk                 # PORT-VK-02: NPKVK01 batched command-stream packet headers, opcodes, & D-179 extern:"npkvk_drv" interface
 │   ├── bridge/
 │   │   ├── driver_supervisor.npk            # PORT-VK-02: nbridge::spawn_driver lifecycle, watchdog deadlines, stderr ring capture, clean reap/respawn
@@ -104,6 +107,7 @@ npkvulkan/
 │   │   └── render_graph.npk                 # PORT-VK-07: Topological pass DAG compiler, transient attachment aliasing, & Dynamic Rendering pass encoder
 │   ├── encode/
 │   │   ├── cmd_stream.npk                   # PORT-VK-08: Zero-syscall command-batch encoder (BeginRendering, BindPipeline, PushConstants, PushDescriptors, Draw*, Dispatch, Copy*)
+│   │   ├── ycbcr_sampler.npk                # WP-VK-32: VkSamplerYcbcrConversion for NV12/P010 & shader-matrix fallback
 │   │   ├── pipeline_cache.npk               # PORT-VK-09: Graphics & Compute pipeline state builders, inline ShaderModuleCreateInfo, & disk pipeline-cache persistence (XXH64/Zstd hook)
 │   │   ├── dual_source_lcd.npk              # WP-VK-27: dualSrcBlend probe & subpixel LCD text PSO fallback
 │   │   └── descriptor_table.npk             # PORT-VK-09: Push-descriptor encoder + generation-checked bindless sampled-image / storage-buffer table
@@ -117,6 +121,7 @@ npkvulkan/
     ├── test_tlsf_granularity.npk            # 100,000-op deterministic TLSF alloc/free fuzz + bufferImageGranularity & nonCoherentAtomSize boundary proofs
     ├── test_sync2_barriers.npk              # Exhaustive RAR/WAR/RAW/WAW & layout-transition barrier synthesis tests
     ├── test_lavapipe_golden.npk             # Live end-to-end NPKDRV03 + Mesa Lavapipe offscreen triangle, SDF quad, & compute readback SHA-256 test
+    ├── test_video_ycbcr.npk                 # YCbCr accuracy on lavapipe, decode conformance & hostile video packets
     └── test_driver_fault_survival.npk       # Injects SIGSEGV, infinite sleep, & hostile ring tail in npkvk_drv -> proves Nitpick TCB survives with 0 leaks
 ```
 
@@ -183,7 +188,7 @@ To eliminate driver `vkAllocateMemory` churn (`maxMemoryAllocationCount` can be 
 | Port ID | Module Path | Exported Types & Functions | Consumers |
 | :--- | :--- | :--- | :--- |
 | **`PORT-VK-01`** | `src/contracts/handles.npk`, `src/contracts/types_limits.npk` | `VkBufferId`, `VkImageId`, `VkSamplerId`, `VkPipelineId`, `VkSwapchainId` (`{ int32:slot; uint32:gen; }`), `VkFormat`, `VkStageFlags2`, `VkAccessFlags2`, `VkImageLayout`, `DeviceCaps`, `VkLimits` | All `npkvulkan` tracks & `npkrender-gui` |
-| **`PORT-VK-02`** | `src/contracts/wire_opcodes.npk`, `src/bridge/driver_supervisor.npk` | `extern:"npkvk_drv"`, `DriverSupervisor`, `spawn_vk_driver`, `check_driver_health`, `reap_vk_driver`, `VkFaultReport` (captures `VK_EXT_device_fault` + stderr tail) | `PORT-VK-03`, `PORT-VK-08`, `PORT-VK-12` |
+| **`PORT-VK-02`** | `src/contracts/wire_opcodes.npk`, `src/bridge/driver_supervisor.npk` | `extern:"npkvk_drv"`, `VkVideoCaps` and the video opcodes (`src/contracts/video_opcodes.npk`), `DriverSupervisor`, `spawn_vk_driver`, `check_driver_health`, `reap_vk_driver`, `VkFaultReport` (captures `VK_EXT_device_fault` + stderr tail) | `PORT-VK-03`, `PORT-VK-08`, `PORT-VK-12` |
 | **`PORT-VK-03`** | `src/bridge/shm_arena.npk` | `SharedGpuSlab`, `alloc_ring_batch_slice`, `import_exported_dmabuf_slab`, `verify_shm_seals_and_extent` | `PORT-VK-04`, `PORT-VK-08`, `PORT-VK-11` |
 | **`PORT-VK-04`** | `src/memory/tlsf_allocator.npk`, `src/memory/upload_ring.npk` | `TlsfPool`, `tlsf_alloc`, `tlsf_free`, `FrameUploadRing`, `stage_bytes`, `stage_image_rect`, `align_buffer_image_granularity`, `align_non_coherent_flush` | `PORT-VK-08`, `PORT-VK-12` |
 | **`PORT-VK-05`** | `src/spirv/spirv_builder.npk`, `src/spirv/spirv_validator.npk` | `SpirvBuilder`, `emit_header_1_6`, `op_type_*`, `op_decorate_*`, `validate_spirv_module`, `SpirvValError` | `PORT-VK-06`, `PORT-VK-09` |
@@ -197,17 +202,17 @@ To eliminate driver `vkAllocateMemory` churn (`maxMemoryAllocationCount` can be 
 
 ---
 
-## 6. Parallel Zero-Collision Work-Package Breakdown (`30` WPs Across 6 Tracks)
+## 6. Parallel Zero-Collision Work-Package Breakdown (`32` WPs Across 6 Tracks)
 
 Once Phase 0 (`WP-VK-01..03`) freezes `src/contracts/*`, **6 parallel worker seats (`Track A..F`)** execute simultaneously with **zero shared writable file paths**:
 
 | WP ID | Track | Exclusive Writable File Path(s) | Exact Deliverable & Technical Invariants | Depends On | Gate(s) |
 | :--- | :---: | :--- | :--- | :--- | :--- |
 | **`WP-VK-01`** | **Phase 0** | `nitpick.toml`, `src/contracts/handles.npk`, `src/contracts/types_limits.npk` | Generation-counted `(slot, gen)` handles, Vulkan 1.3/1.4 format/stage2/access2/layout enums, `DeviceCaps`, `VkLimits`, zero `DEF-235` banned identifiers. | — | `AT-VK-01` |
-| **`WP-VK-02`** | **Phase 0** | `src/contracts/wire_opcodes.npk`, `driver/npkvk_wire_abi.h` | Matching Nitpick & C11 packed 8-byte-aligned command-stream opcodes (`0x0100..0x04FF`), error status codes, and `extern:"npkvk_drv"` block (`D-179` FNV-1a interface hash). | `WP-VK-01` | `AT-VK-02` |
+| **`WP-VK-02`** | **Phase 0** | `src/contracts/wire_opcodes.npk`, `driver/npkvk_wire_abi.h` | Matching Nitpick & C11 packed 8-byte-aligned command-stream opcodes (`0x0100..0x04FF`; `0x0500..0x05FF` is reserved for `WP-VK-31`), error status codes, and `extern:"npkvk_drv"` block (`D-179` FNV-1a interface hash). | `WP-VK-01` | `AT-VK-02` |
 | **`WP-VK-03`** | **Phase 0** | `scripts/verify_seed.sh`, `scripts/build_npk.sh` | Automated `--extra-picky=no-wildx` builder + Phase-0 `-O0 == -O2` static ELF & `SROA -> ikos-pp -> ikos-analyzer` `SAFE` gate runner. | `WP-VK-02` | `AT-VK-03` |
 | **`WP-VK-04`** | **Track A** *(Driver & Bridge)* | `driver/vk_dispatch_min.h` | Self-contained C11 Vulkan 1.3/1.4 loader shim (`dlopen("libvulkan.so.1")` + `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`), zero SDK header build dependency if system lacks `<vulkan/vulkan.h>`. | `WP-VK-02` | `AT-VK-04` |
-| **`WP-VK-05`** | **Track A** *(Driver & Bridge)* | `driver/npkvk_drv.c`, `scripts/build_driver.sh` | `< 1,400`-LOC C11 `sdk/npkdrv.h` `NPKDRV03` daemon: `npkdrv_init` hash check, Vulkan 1.4/1.3 instance+device init (`dynamicRendering`, `synchronization2`, `timelineSemaphore`, `scalarBlockLayout`, `maintenance4` for `LocalSizeId`, `maintenance5`, `pushDescriptor`, `hostImageCopy`, `device_fault`), `65,536`-slot generation-checked handle table, command-batch interpreter, bounded timeouts. | `WP-VK-04` | `AT-VK-05`, `AT-VK-06` |
+| **`WP-VK-05`** | **Track A** *(Driver & Bridge)* | `driver/npkvk_drv.c`, `scripts/build_driver.sh` | `< 1,400`-LOC C11 `sdk/npkdrv.h` `NPKDRV03` daemon: `npkdrv_init` hash check, Vulkan 1.4/1.3 instance+device init (`dynamicRendering`, `synchronization2`, `timelineSemaphore`, `scalarBlockLayout`, `maintenance4` for `LocalSizeId`, `maintenance5`, `pushDescriptor`, `hostImageCopy`, `device_fault`), `65,536`-slot generation-checked handle table, command-batch interpreter, bounded timeouts. Opcodes `0x0500..0x05FF`, the extra device extensions and the decode queue go through a hook table declared in `npkvk_wire_abi.h`; until `WP-VK-31` fills it, they answer "unsupported". `build_driver.sh` compiles every `driver/*.c`. | `WP-VK-04` | `AT-VK-05`, `AT-VK-06` |
 | **`WP-VK-06`** | **Track A** *(Driver & Bridge)* | `src/bridge/driver_supervisor.npk` | Nitpick `DriverSupervisor`: `nbridge::spawn_driver`, capability handshake unmarshaling into `DeviceCaps`, deadline watchdog, stderr diagnostic ring reader, poison/reap state machine. | `WP-VK-02` | `AT-VK-06` |
 | **`WP-VK-07`** | **Track A** *(Driver & Bridge)* | `src/bridge/shm_arena.npk` | Sealed `NPKDRV03` bulk region slicer (call-marshalling area + staging partitions) + optional `SCM_RIGHTS` `DMA-BUF` external-memory `mmap` importer with fd-size verification and `DMA_BUF_IOCTL_SYNC` bracketing (`VkExternalMemoryProperties` gated). | `WP-VK-06` | `AT-VK-07` |
 | **`WP-VK-08`** | **Track B** *(TLSF & Memory)* | `src/memory/tlsf_allocator.npk` | Pure-integer `O(1)` TLSF sub-allocator (`FL=32, SL=16`, `clz64`/`ctz32` free bitmaps, segregated `LINEAR_HOST` vs `OPTIMAL_DEVICE` pools, `align_buffer_image_granularity`, `VkMemoryDedicatedRequirements` bypass). | `WP-VK-01` | `AT-VK-08`, `AT-VK-09` |
@@ -231,14 +236,16 @@ Once Phase 0 (`WP-VK-01..03`) freezes `src/contracts/*`, **6 parallel worker sea
 | **`WP-VK-26`** | **Polish & Proof** | `src/spirv/compute_helpers.npk` | Helper builders for 1D/2D compute dispatches (`LocalSizeId` per Vulkan 1.3/1.4 deprecation of `WorkgroupSize`), storage-buffer prefix sums, and GPU timestamp queries (`timestampComputeAndGraphics` guaranteed in 1.4). | `WP-VK-12`, `WP-VK-23` | `AT-VK-13` |
 | **`WP-VK-27`** | **Polish & Proof** | `src/encode/dual_source_lcd.npk` | Optional `dualSrcBlend` capability probe + 2-attachment/dual-source subpixel LCD text PSO fallback (gracefully degrading to luminance-weighted `R8Unorm` linear blend when `dualSrcBlend == false`). | `WP-VK-19` | `AT-VK-17` |
 | **`WP-VK-28`** | **Polish & Proof** | `src/bridge/telemetry_fault.npk` | Structured `VkFaultReport` formatter parsing `VK_EXT_device_fault` vendor address ranges + last 4 KiB of `npkvk_drv` `stderr` diagnostic ring for `npkrender-gui` failover logs. | `WP-VK-06` | `AT-VK-24` |
-| **`WP-VK-29`** | **Polish & Proof** | `roadmap/MILESTONES.md` | Machine-verified gate checklist recording Z3/`npkprove` obligations, NIKOS `0`-unsafe SQLite summaries, and `lavapipe` golden frame hashes. | `WP-VK-24`, `WP-VK-25` | `AT-VK-01..24` |
+| **`WP-VK-29`** | **Polish & Proof** | `roadmap/MILESTONES.md` | Machine-verified gate checklist recording Z3/`npkprove` obligations, NIKOS `0`-unsafe SQLite summaries, and `lavapipe` golden frame hashes. | `WP-VK-24`, `WP-VK-25`, `WP-VK-32` | `AT-VK-01..26` |
 | **`WP-VK-30`** | **Polish & Proof** | `README.md` | Complete API quickstart, `D-149` supervision diagram, Vulkan 1.4/1.3 capability matrix, and `npkrender-gui` integration examples. | `WP-VK-29` | `AT-VK-24` |
+| **`WP-VK-31`** | **Track A** *(Driver & Bridge)* | `src/contracts/video_opcodes.npk`, `driver/npkvk_video_abi.h`, `driver/npkvk_video.c` | Vulkan Video decode behind `NPKDRV03`, in its own `< 900`-LOC C11 file: opcodes `0x0500..0x05FF` to query `VkVideoCaps`, create and destroy a session with its memory and DPB images, update session parameters, decode one frame, and create a YCbCr conversion. `VkVideoCaps` holds the codec mask (H.264, H.265, AV1, VP9), extent limits, `maxDpbSlots`, `maxActiveReferencePictures`, bitstream offset/size alignments, and whether DPB and output images coincide. The driver bounds-checks every offset, count and slot against the bitstream slab and the session's own limits before it fills a `StdVideo*` struct; a device without a decode queue reports codec mask `0`. Decode-to-graphics hand-off uses a queue-family ownership transfer and the timeline semaphore. | `WP-VK-05`, `WP-VK-07` | `AT-VK-26` |
+| **`WP-VK-32`** | **Track E** *(Encode & Pipe)* | `src/encode/ycbcr_sampler.npk`, `tests/test_video_ycbcr.npk` | `VkSamplerYcbcrConversion` client for `NV12` (`G8_B8R8_2PLANE_420_UNORM`) and `P010` (`G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`): BT.601/709/2020 matrix, narrow/full range, chroma siting. Such a sampler must be an immutable sampler of its set layout, so it takes its own push-descriptor layout and PSO key, never the bindless table. Falls back to two plane views and a shader matrix when `samplerYcbcrConversion` or the format feature is missing. | `WP-VK-19`, `WP-VK-20`, `WP-VK-23`, `WP-VK-31` | `AT-VK-25`, `AT-VK-26` |
 
 *(Note: `WP-VK-04..22` partition across 6 concurrent tracks with strict single-writer file ownership—zero merge collisions.)*
 
 ---
 
-## 7. Machine-Checkable Acceptance Gates (`AT-VK-01..24`)
+## 7. Machine-Checkable Acceptance Gates (`AT-VK-01..26`)
 
 1. **`AT-VK-01` (Zero-Wildx & Keyword Hygiene)**: 100% of `src/**/*.npk` and `tests/**/*.npk` compile under `npkc --extra-picky=no-wildx` with `0` warnings and `0` `DEF-235` reserved-keyword violations.
 2. **`AT-VK-02` (`D-179` Wire Hash Lockstep)**: `raw npkvk_drv_iface_hash()` in Nitpick equals `npkdrv_iface_hash(canon)` in `driver/npkvk_drv.c` bit-for-bit; mutating one parameter type triggers immediate `EDriverSpawn` handshake refusal.
@@ -264,6 +271,8 @@ Once Phase 0 (`WP-VK-01..03`) freezes `src/contracts/*`, **6 parallel worker sea
 22. **`AT-VK-22` (End-to-End Lavapipe Golden Frame)**: `test_lavapipe_golden.npk` renders the reference UI + Slug curve + SDF shadow scene on CPU Vulkan 1.4 with exact SHA-256 match across `-O0` and `-O2`.
 23. **`AT-VK-23` (Zero Vulkan Validation Layer Warnings)**: Running the full `tests/*` suite under `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (forwarded to `npkvk_drv` in the handshake's `env_block`) emits `0` errors and `0` warnings.
 24. **`AT-VK-24` (`D-149` Driver Crash & Hang Survival)**: Killing `npkvk_drv` with `SIGSEGV`, hanging it past deadline, or poisoning ring `tail` returns `EDriverFault` / `EDriverDeadline` / `EDriverProtocol` cleanly to Nitpick with `0` leaked fds or `Shm` mappings.
+25. **`AT-VK-25` (YCbCr Sampling Accuracy)**: On `lavapipe`, `NV12` and `P010` test patterns sampled through `VkSamplerYcbcrConversion` and through the shader-matrix fallback both stay within `1/255` per channel of the ITU-R float64 reference, for every matrix and range.
+26. **`AT-VK-26` (Vulkan Video Decode & Refusal)**: On a device with a decode queue, short H.264, H.265 and AV1 conformance streams decode bit-exactly to their published frame checksums; on one without, the test says it skipped decode, and `VkVideoCaps` reports codec mask `0`. On every device, out-of-range slots, offsets, sizes and stale session handles are refused with `0` ASan/UBSan reports in `npkvk_drv`.
 
 ---
 

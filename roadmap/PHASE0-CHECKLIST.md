@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkvulkan` (skeleton commit `8c9b51593f14b2ca63fe440019fe382d2bb04d33`)
 - **Ecosystem Build Tier**: `Tier 1` (Linux-only)
-- **Scope**: `30` Work Packages | `12` Frozen Interface Ports | `24` Acceptance Gates
+- **Scope**: `32` Work Packages | `12` Frozen Interface Ports | `26` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKVULKAN-MASTER-BLUEPRINT.md`
