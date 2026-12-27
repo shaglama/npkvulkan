@@ -1,0 +1,191 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkvulkan (shaglama/npkvulkan).
+mod:npkvulkan_seed;
+
+pub fixed uint32:SPIRV_MAGIC_LE      = 119734787u32; // 0x07230203
+pub fixed uint32:SPIRV_VER_1_0       = 65536u32;     // 0x00010000
+pub fixed uint32:SPIRV_VER_1_6       = 67072u32;     // 0x00010600
+pub fixed uint32:SPIRV_MAX_ID_BOUND  = 4194303u32;   // SPIR-V universal limit on the ID bound
+
+#[derive(Copy)] pub struct:VkDeviceHandle   = { int64:slot; uint32:gen; };
+#[derive(Copy)] pub struct:VkBufferHandle   = { int64:slot; uint32:gen; };
+#[derive(Copy)] pub struct:VkImageHandle    = { int64:slot; uint32:gen; };
+#[derive(Copy)] pub struct:VkPipelineHandle = { int64:slot; uint32:gen; };
+
+// 1. Pure-Nitpick SPIR-V 1.6 Header & Instruction Bounds Validator (defeats malformed shader OOB/stack-overflow CVEs like CVE-2026-40393).
+pub func:validate_spirv_inst = bool(uint32:magic, uint32:ver, uint32:id_bound, uint32:inst_word0, uint32:rem_words, uint32:res_id, int64:prev_sec, int64:curr_sec) pure never fails {
+    if (magic != 119734787u32) { pass false; }
+    // Version word is `0x00MMmm00`: the low byte must be zero, and only 1.0 .. 1.6 are accepted.
+    if ((ver < 65536u32) || (ver > 67072u32) || ((ver & 255u32) != 0u32)) { pass false; }
+    if ((id_bound < 2u32) || (id_bound > 4194303u32)) { pass false; }
+    uint32:word_cnt = inst_word0 >> 16u32;
+    if ((word_cnt < 1u32) || (word_cnt > rem_words)) { pass false; }
+    if (res_id >= id_bound) { pass false; }
+    // SPIR-V §2.4 logical layout sections 1..11 must be monotonically non-decreasing.
+    if ((prev_sec < 1i64) || (curr_sec < prev_sec) || (curr_sec > 11i64)) { pass false; }
+    pass true;
+};
+
+// 2. Integer TLSF Sub-Allocator `bufferImageGranularity` & `nonCoherentAtomSize` Alignment Invariants.
+pub func:align_buffer_image_granularity = int64(int64:offset_bytes, int64:granularity, bool:crosses_linear_optimal) pure never fails {
+    int64:safe_off = is (offset_bytes < 0i64) : 0i64 : (is (offset_bytes > 17179869184i64) : 17179869184i64 : offset_bytes);
+    if (!crosses_linear_optimal) { pass safe_off; }
+    // Vulkan 1.4 guarantees max bufferImageGranularity <= 4096 (131072 in Vulkan 1.3); must be power of two in [1, 131072].
+    int64:g = is (granularity <= 1i64) : 1i64 : (is (granularity > 131072i64) : 131072i64 : granularity);
+    int64:rem = safe_off % g;
+    if (rem == 0i64) { pass safe_off; }
+    pass (safe_off + (g - rem));
+};
+
+#[derive(Copy)]
+pub struct:FlushSpan = {
+    int64:aligned_off;
+    int64:aligned_len;
+};
+
+pub func:align_non_coherent_flush = FlushSpan(int64:raw_off, int64:raw_len, int64:atom_sz, int64:heap_sz) pure never fails {
+    int64:hsz = is (heap_sz < 0i64) : 0i64 : (is (heap_sz > 17179869184i64) : 17179869184i64 : heap_sz);
+    int64:asz = is (atom_sz <= 1i64) : 1i64 : (is (atom_sz > 4096i64) : 4096i64 : atom_sz);
+    int64:roff = is (raw_off < 0i64) : 0i64 : (is (raw_off > hsz) : hsz : raw_off);
+    int64:max_rem = hsz - roff;
+    int64:rlen = is (raw_len < 0i64) : 0i64 : (is (raw_len > max_rem) : max_rem : raw_len);
+    int64:down_off = roff - (roff % asz);
+    int64:hi_raw = roff + rlen;
+    int64:hi_rem = hi_raw % asz;
+    int64:hi_up = is (hi_rem == 0i64) : hi_raw : (hi_raw + (asz - hi_rem));
+    int64:hi_clamped = is (hi_up > hsz) : hsz : hi_up;
+    pass FlushSpan{ aligned_off: down_off, aligned_len: hi_clamped - down_off };
+};
+
+// 3. Render-Graph `VK_KHR_synchronization2` Automatic Hazard & Image-Layout Barrier Synthesizer.
+#[derive(Copy)]
+pub struct:Sync2Barrier = {
+    bool:needs_barrier;
+    int64:src_stage_mask;
+    int64:src_access_mask;
+    int64:dst_stage_mask;
+    int64:dst_access_mask;
+    bool:transition_layout;
+};
+
+pub func:synth_sync2_barrier = Sync2Barrier(int64:prev_stage, int64:prev_access, bool:prev_write, int64:prev_layout, int64:next_stage, int64:next_access, bool:next_write, int64:next_layout) pure never fails {
+    bool:layout_changed = (prev_layout != next_layout);
+    // Read-After-Read with identical image layout requires ZERO barrier!
+    if ((!prev_write) && (!next_write) && (!layout_changed)) {
+        pass Sync2Barrier{
+            needs_barrier: false,
+            src_stage_mask: 0i64,
+            src_access_mask: 0i64,
+            dst_stage_mask: 0i64,
+            dst_access_mask: 0i64,
+            transition_layout: false
+        };
+    }
+    // Write-After-Read without layout transition requires execution dependency ONLY (`srcAccessMask = 0, dstAccessMask = 0`).
+    if ((!prev_write) && next_write && (!layout_changed)) {
+        pass Sync2Barrier{
+            needs_barrier: true,
+            src_stage_mask: prev_stage,
+            src_access_mask: 0i64,
+            dst_stage_mask: next_stage,
+            dst_access_mask: 0i64,
+            transition_layout: false
+        };
+    }
+    // Read-After-Write, Write-After-Write, or Image Layout Transition requires full memory availability + visibility barrier.
+    int64:eff_src_acc = is (prev_write) : prev_access : 0i64;
+    pass Sync2Barrier{
+        needs_barrier: true,
+        src_stage_mask: prev_stage,
+        src_access_mask: eff_src_acc,
+        dst_stage_mask: next_stage,
+        dst_access_mask: next_access,
+        transition_layout: layout_changed
+    };
+};
+
+// 4. Overflow-Free Modulo-2^64 Nitpick `D-179` / `NPKDRV03` Interface Hash Step (`0xCBF5DAE484222325`, prime `2^40 + 435`).
+pub func:u64_max_val = uint64() pure never fails {
+    pass ((4294967295u64 << 32u64) | 4294967295u64);
+};
+
+pub func:add_wrap_u64 = uint64(uint64:a, uint64:b) pure never fails {
+    uint64:umax = raw u64_max_val();
+    uint64:rem = umax - a;
+    if (b > rem) {
+        pass ((b - rem) - 1u64);
+    }
+    pass (a + b);
+};
+
+pub func:npkdrv_d179_seed = uint64() pure never fails {
+    pass ((3421887204u64 << 32u64) | 2216829733u64);
+};
+
+pub func:npkdrv_d179_step = uint64(uint64:acc, uint8:ch) pure never fails {
+    uint64:v = acc ^ (ch => uint64);
+    uint64:lo32 = v & 4294967295u64;
+    uint64:hi32 = v >> 32u64;
+    uint64:p_lo = lo32 * 435u64;
+    uint64:p_hi = ((hi32 * 435u64) & 4294967295u64) << 32u64;
+    uint64:p_40 = (lo32 & 16777215u64) << 40u64;
+    uint64:s0 = raw add_wrap_u64(p_lo, p_hi);
+    pass (raw add_wrap_u64(s0, p_40));
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Valid SPIR-V 1.6 instruction (`word_cnt = 4, opcode = OpTypeFloat = 22 -> (4 << 16) | 22 = 262166`; the 4th word is the optional FP Encoding)
+    if (!(raw validate_spirv_inst(119734787u32, 67072u32, 128u32, 262166u32, 16u32, 5u32, 8i64, 9i64))) { pass 1i32; }
+    // Reject truncated instruction (`word_cnt = 4 > rem_words = 3`) and out-of-order section (`9 -> 7`)
+    if (raw validate_spirv_inst(119734787u32, 67072u32, 128u32, 262166u32, 3u32, 5u32, 8i64, 9i64)) { pass 2i32; }
+    if (raw validate_spirv_inst(119734787u32, 67072u32, 128u32, 262166u32, 16u32, 5u32, 9i64, 7i64)) { pass 3i32; }
+
+    // 2. Vulkan 1.4 4096-byte `bufferImageGranularity` alignment (`5000 -> 8192` when linear follows optimal)
+    if ((raw align_buffer_image_granularity(5000i64, 4096i64, true)) != 8192i64) { pass 4i32; }
+    if ((raw align_buffer_image_granularity(5000i64, 4096i64, false)) != 5000i64) { pass 5i32; }
+
+    // 3. `nonCoherentAtomSize = 64` flush clamping at end of 1000-byte heap (`off=950, len=30 -> aligned_off=896, aligned_len=104`)
+    FlushSpan:fs = raw align_non_coherent_flush(950i64, 30i64, 64i64, 1000i64);
+    if ((fs.aligned_off != 896i64) || (fs.aligned_len != 104i64)) { pass 6i32; }
+
+    // 4. `Synchronization2` RAR elision vs WAR execution-only vs RAW memory barrier
+    Sync2Barrier:b_rar = raw synth_sync2_barrier(8i64, 32i64, false, 2i64, 8i64, 32i64, false, 2i64);
+    if (b_rar.needs_barrier) { pass 7i32; }
+    Sync2Barrier:b_war = raw synth_sync2_barrier(8i64, 32i64, false, 2i64, 16i64, 64i64, true, 2i64);
+    if ((!b_war.needs_barrier) || (b_war.src_access_mask != 0i64) || (b_war.dst_access_mask != 0i64)) { pass 8i32; }
+    Sync2Barrier:b_raw = raw synth_sync2_barrier(16i64, 64i64, true, 2i64, 8i64, 32i64, false, 5i64);
+    if ((!b_raw.needs_barrier) || (b_raw.src_access_mask != 64i64) || (b_raw.dst_access_mask != 32i64) || (!b_raw.transition_layout)) { pass 9i32; }
+
+    // 5. D-179 FNV-1a exact step check (`(0xCBF5DAE484222325 ^ 0x3B) * 0x100000001B3 mod 2^64` = 0xB4E6104C8601ABFA)
+    uint64:h0 = raw npkdrv_d179_seed();
+    uint64:h1 = raw npkdrv_d179_step(h0, 59u8);
+    if (h1 != ((3034976332u64 << 32u64) | 2248256506u64)) { pass 10i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
