@@ -18,8 +18,9 @@ class Server:
         self.process = subprocess.Popen(["Xvfb", "-displayfd", str(writable), "-screen", "0", "640x480x24", "-nolisten", "tcp", "-noreset", "-ac"], pass_fds=(writable,), stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL)
         os.close(writable)
-        self.display = f":{int(os.read(readable, 20))}"
-        os.close(readable)
+        # The number and the end of its line come one after the other, and a server that can't write the second one gives up
+        with os.fdopen(readable) as line:
+            self.display = f":{int(line.readline())}"
 
     def close(self) -> None:
         self.process.terminate()
