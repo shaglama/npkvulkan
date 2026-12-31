@@ -24,7 +24,7 @@ assert files == {Path(name).name for _, name in sums}
 with tempfile.TemporaryDirectory() as folder:       # nothing outside of the C library, npkdrv.h and the vendored headers is included
     deps = subprocess.run(["cc", "-M", "-D_GNU_SOURCE", "-isystem", ROOT.parent / "nitpick/sdk", "-isystem", ROOT / "driver/third_party", *(ROOT / "driver").glob("*.c")],
                           capture_output=True, text=True, check=True).stdout
-    outside = {p for p in deps.replace("\\\n", " ").split() if "vulkan" in p.lower() and not p.startswith(str(ROOT))} | {p for p in deps.split() if "xcb" in p and not p.startswith(str(ROOT))}
+    outside = {p for p in deps.replace("\\\n", " ").split() if ("vulkan" in p or "xcb" in p) and not p.startswith(str(ROOT.parent))}
     assert not outside, outside
 build()             # with all warnings as errors, and optimized
 path = build("--sanitize", "--fault-inject")

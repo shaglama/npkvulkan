@@ -1,6 +1,7 @@
 """The driver without Nitpick: starts it as Nitpick's bridge does (nitpick/sdk/npkdrv.h) and speaks with it. So a test can look at the driver alone, built with sanitizers, and say
 anything to it. Also what of Vulkan there is on this machine: Mesa's lavapipe, which draws on the CPU, and Khronos' validation layer, which finds wrong uses of Vulkan."""
 
+import ctypes
 import fcntl
 import mmap
 import os
@@ -81,9 +82,11 @@ def cmd(op: str, *fields: int) -> list[int]:
 class Driver:
     def __init__(self, path: Path, env: dict[str, str] | None = None, api: int = VULKAN_1_4, interface: list[str] = INTERFACE, start: bool = True):
         self.size = BULK + W["SHM_BYTES"]
-        memory = os.memfd_create("npkdrv", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        # By their numbers: a Python that was built for old systems doesn't have the names
+        memory = ctypes.CDLL(None, use_errno=True).syscall(319, b"npkdrv", 3)       # memfd_create, MFD_CLOEXEC | MFD_ALLOW_SEALING
+        assert memory >= 0, ctypes.get_errno()
         os.ftruncate(memory, self.size)
-        fcntl.fcntl(memory, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        fcntl.fcntl(memory, 1033, 7)            # F_ADD_SEALS: neither smaller, nor larger, nor other seals
         self.shared = mmap.mmap(memory, self.size)
         struct.pack_into("<QIIQQ", self.shared, 0, 0x4E504B4452563033, 3, RING, BULK, self.size - BULK)
         self.control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
