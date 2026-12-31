@@ -47,6 +47,15 @@ VkImageAspectFlags aspect_of(uint32_t format) {
     return is_depth(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
+/* Pictures of video: a plane of brightness, and one of two colour differences with half as many pixels each way. */
+uint32_t plane_format(uint32_t format, int64_t plane) {
+    if (format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
+        return plane == 1 ? VK_FORMAT_R8_UNORM : plane == 2 ? VK_FORMAT_R8G8_UNORM : 0;
+    if (format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+        return plane == 1 ? VK_FORMAT_R16_UNORM : plane == 2 ? VK_FORMAT_R16G16_UNORM : 0;
+    return 0;
+}
+
 /* --- What the driver has of its own */
 
 static VkResult make_layout(VkDescriptorSetLayout *out, const VkDescriptorSetLayoutBinding *all, uint32_t count,
@@ -300,7 +309,12 @@ static bool check_image(const int64_t *f) {
                           VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const int64_t most = drv.limits.maxImageDimension2D;
     uint32_t bytes = IN(f[1], 1, INT32_MAX) ? pixel_bytes((uint32_t)f[1]) : 0;
-    if (!bytes || !IN(f[2], 1, most) || !IN(f[3], 1, most))
+    const bool planar = !bytes && IN(f[1], 1, INT32_MAX) && plane_format((uint32_t)f[1], 1);
+    if (planar && (f[2] % 2 || f[3] % 2 || f[4] != 1 || f[6] ||
+                   (f[5] & ~(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT))))
+        return refuse("no such image with planes");
+    if ((!bytes && !planar) || !IN(f[2], 1, most) || !IN(f[3], 1, most))
         return refuse("no image of %lld by %lld of format %lld", (long long)f[2], (long long)f[3], (long long)f[1]);
     int64_t longer = f[2] > f[3] ? f[2] : f[3];
     if (!IN(f[4], 1, NPKVK_MOST_LEVELS) || (longer >> (f[4] - 1)) < 1) return refuse("%lld levels", (long long)f[4]);
@@ -324,14 +338,17 @@ static bool check_image(const int64_t *f) {
 }
 static int do_image(const int64_t *f) {
     struct thing *t = the(f[0]);
-    const VkFormat formats[] = {(VkFormat)t->i.format, (VkFormat)t->i.second_format};
+    const uint32_t plane = plane_format(t->i.format, 1);
+    const VkFormat formats[] = {(VkFormat)t->i.format, (VkFormat)(plane ? plane : t->i.second_format),
+                                (VkFormat)plane_format(t->i.format, 2)};
+    const bool several = plane || t->i.second_format;
     const VkImageFormatListCreateInfo both = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
-                                              .viewFormatCount = 2,
+                                              .viewFormatCount = plane ? 3 : 2,
                                               .pViewFormats = formats};
-    const VkImageCreateFlags flags = t->i.second_format ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
+    const VkImageCreateFlags flags = several ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
     const VkPhysicalDeviceImageFormatInfo2 asked = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-        .pNext = t->i.second_format ? &both : NULL,
+        .pNext = several ? &both : NULL,
         .format = formats[0],
         .type = VK_IMAGE_TYPE_2D,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -363,15 +380,16 @@ static int do_image(const int64_t *f) {
 }
 
 static VkResult make_view(const struct thing *t, uint32_t format, uint32_t levels, VkImageUsageFlags usage,
-                          VkImageView *out) {
+                          VkImageAspectFlags aspect, const void *more, VkImageView *out) {
     const VkImageViewUsageCreateInfo only = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                             .pNext = more,
                                              .usage = usage};
     const VkImageViewCreateInfo how = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                        .pNext = &only,
                                        .image = t->i.image,
                                        .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                        .format = (VkFormat)format,
-                                       .subresourceRange = {aspect_of(format), 0, levels, 0, 1}};
+                                       .subresourceRange = {aspect, 0, levels, 0, 1}};
     return vk.vkCreateImageView(drv.device, &how, NULL, out);
 }
 /* The ways to look at an image that its uses ask for. */
@@ -379,12 +397,35 @@ VkResult make_views(struct thing *t) {
     const VkImageUsageFlags drawn = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     const VkImageUsageFlags read = t->i.usage & VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags one = t->i.usage & (drawn | VK_IMAGE_USAGE_STORAGE_BIT);
+    const VkImageAspectFlags aspect = aspect_of(t->i.format);
     VkResult r = VK_SUCCESS;
-    if (read) r = make_view(t, t->i.format, t->i.levels, read, &t->i.whole);
-    if (!r && one) r = make_view(t, t->i.format, 1, one, &t->i.target);
+    if (plane_format(t->i.format, 1)) {
+        for (int k = 0; !r && read && k < 2; k++)
+            r = make_view(t, plane_format(t->i.format, k + 1), 1, read,
+                          k ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT, NULL, &t->i.planes[k]);
+        return r;
+    }
+    if (read) r = make_view(t, t->i.format, t->i.levels, read, aspect, NULL, &t->i.whole);
+    if (!r && one) r = make_view(t, t->i.format, 1, one, aspect, NULL, &t->i.target);
     if (!r && t->i.second_format && (one & drawn))
-        r = make_view(t, t->i.second_format, 1, one & drawn, &t->i.second);
+        r = make_view(t, t->i.second_format, 1, one & drawn, aspect, NULL, &t->i.second);
     return r;
+}
+/* An image with planes as one with colours: a view belongs to the matrix of its sampler. NULL when there are no more. */
+VkImageView converted_view(struct thing *t, const struct thing *sampler) {
+    const uint32_t place = place_of(sampler) + 1;
+    int i = 0;
+    while (i < 4 && t->i.converted[i].sampler && t->i.converted[i].sampler != place) i++;
+    if (i == 4) return VK_NULL_HANDLE;
+    if (!t->i.converted[i].sampler) {
+        const VkSamplerYcbcrConversionInfo with = {.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
+                                                   .conversion = sampler->s.conversion};
+        if (make_view(t, t->i.format, 1, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &with,
+                      &t->i.converted[i].view))
+            return VK_NULL_HANDLE;
+        t->i.converted[i].sampler = place;
+    }
+    return t->i.converted[i].view;
 }
 static int do_bind_image(const int64_t *f) {
     struct thing *t = the(f[0]);
@@ -466,6 +507,57 @@ static int do_sampler(const int64_t *f) {
         .maxLod = VK_LOD_CLAMP_NONE,
         .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
     return code_of(vk.vkCreateSampler(drv.device, &how, NULL, &the(f[0])->s.sampler));
+}
+
+/* handle, format, matrix, whether all numbers are used, whether chroma lies between pixels in x and in y, whether it is
+ * linear */
+static bool check_ycbcr(const int64_t *f) {
+    if (!IN(f[1], 1, INT32_MAX) || !plane_format((uint32_t)f[1], 1) || !IN(f[2], NPKVK_YCBCR_709, NPKVK_YCBCR_2020) ||
+        !IN(f[3], 0, 1) || !IN(f[4], 0, 1) || !IN(f[5], 0, 1) || !IN(f[6], 0, 1))
+        return refuse("no such matrix");
+    if (!drv.ycbcr) return refuse("no samplers with a matrix here");
+    struct thing *t = plan_new(f[0], SAMPLER);
+    if (t) t->s.format = (uint32_t)f[1];
+    return t != NULL;
+}
+static int do_ycbcr(const int64_t *f) {
+    struct thing *t = the(f[0]);
+    VkFormatProperties2 can = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+    vk.vkGetPhysicalDeviceFormatProperties2(drv.physical, (VkFormat)t->s.format, &can);
+    const VkFormatFeatureFlags have = can.formatProperties.optimalTilingFeatures;
+    VkFormatFeatureFlags needed = 0;
+    if (f[4] || f[5]) needed |= VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT;
+    if (!f[4] || !f[5]) needed |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
+    if (f[6]) needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+    if ((have & needed) != needed) return NPKVK_R_UNSUPPORTED;
+    const VkFilter chroma = f[6] ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    /* The filter for brightness has to be the same where the device can't have two */
+    const VkFilter filter = have & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT
+                                ? VK_FILTER_LINEAR
+                                : chroma;
+    const VkSamplerYcbcrConversionCreateInfo how = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
+        .format = (VkFormat)t->s.format,
+        .ycbcrModel = (VkSamplerYcbcrModelConversion)f[2],
+        .ycbcrRange = f[3] ? VK_SAMPLER_YCBCR_RANGE_ITU_FULL : VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+        .xChromaOffset = f[4] ? VK_CHROMA_LOCATION_MIDPOINT : VK_CHROMA_LOCATION_COSITED_EVEN,
+        .yChromaOffset = f[5] ? VK_CHROMA_LOCATION_MIDPOINT : VK_CHROMA_LOCATION_COSITED_EVEN,
+        .chromaFilter = chroma};
+    VkResult r = vk.vkCreateSamplerYcbcrConversion(drv.device, &how, NULL, &t->s.conversion);
+    if (r) return code_of(r);
+    const VkSamplerYcbcrConversionInfo with = {.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
+                                               .conversion = t->s.conversion};
+    const VkSamplerCreateInfo sampler = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                         .pNext = &with,
+                                         .magFilter = filter,
+                                         .minFilter = filter,
+                                         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    r = vk.vkCreateSampler(drv.device, &sampler, NULL, &t->s.sampler);
+    if (r) vk.vkDestroySamplerYcbcrConversion(drv.device, t->s.conversion, NULL);
+    return code_of(r);
 }
 
 /* --- Layouts of pipelines: set 0 is that of the frame, 1 the table of images, 2 what is pushed */
@@ -781,7 +873,7 @@ static bool check_table_image(const int64_t *f) {
     if (!t) return false;
     if (!IN(f[2], 1, drv.table_room) || !IN(f[0], 0, (int64_t)drv.table_room - f[2]))
         return refuse("no place %lld in the table, and %lld on", (long long)f[0], (long long)f[2]);
-    if (!(t->i.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (!t->owner && !t->i.foreign))
+    if (!(t->i.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (!t->owner && !t->i.foreign) || plane_format(t->i.format, 1))
         return refuse("this image is not one to be sampled");
     return true;
 }
@@ -879,7 +971,10 @@ void destroy_thing(struct thing *t) {
         vk.vkDestroyImageView(d, t->i.whole, NULL);
         vk.vkDestroyImageView(d, t->i.target, NULL);
         vk.vkDestroyImageView(d, t->i.second, NULL);
-        t->i.whole = t->i.target = t->i.second = VK_NULL_HANDLE;
+        for (int k = 0; k < 2; k++) vk.vkDestroyImageView(d, t->i.planes[k], NULL);
+        for (int k = 0; k < 4; k++) vk.vkDestroyImageView(d, t->i.converted[k].view, NULL);
+        memset(t->i.converted, 0, sizeof t->i.converted);
+        t->i.whole = t->i.target = t->i.second = t->i.planes[0] = t->i.planes[1] = VK_NULL_HANDLE;
         if (t->i.pool) forget_pool_image(t);
         else if (!t->i.foreign) vk.vkDestroyImage(d, t->i.image, NULL);
         t->i.image = VK_NULL_HANDLE;
@@ -915,9 +1010,6 @@ static bool check_destroy(const int64_t *f) {
     return true;
 }
 
-static bool has_fields(int64_t n, int64_t wanted) {
-    return n == wanted || refuse("%lld fields instead of %lld", (long long)n, (long long)wanted);
-}
 
 bool check_thing_command(const int64_t *f, int64_t n) {
     switch (drv.op) {
@@ -927,6 +1019,7 @@ bool check_thing_command(const int64_t *f, int64_t n) {
     case NPKVK_OP_BIND_BUFFER: return has_fields(n, 3) && check_bind(f, BUFFER);
     case NPKVK_OP_BIND_IMAGE: return has_fields(n, 3) && check_bind(f, IMAGE);
     case NPKVK_OP_CREATE_SAMPLER: return has_fields(n, 4) && check_sampler(f);
+    case NPKVK_OP_CREATE_YCBCR: return has_fields(n, 7) && check_ycbcr(f);
     case NPKVK_OP_CREATE_LAYOUT: return check_layout(f, n);
     case NPKVK_OP_CREATE_GRAPHICS: return check_graphics(f, n);
     case NPKVK_OP_CREATE_COMPUTE: return has_fields(n, 5) && check_compute(f);
@@ -952,6 +1045,7 @@ int do_thing_command(const int64_t *f, int64_t n) {
     case NPKVK_OP_BIND_BUFFER: return do_bind_buffer(f);
     case NPKVK_OP_BIND_IMAGE: return do_bind_image(f);
     case NPKVK_OP_CREATE_SAMPLER: return do_sampler(f);
+    case NPKVK_OP_CREATE_YCBCR: return do_ycbcr(f);
     case NPKVK_OP_CREATE_LAYOUT: return do_layout(f);
     case NPKVK_OP_CREATE_GRAPHICS: return do_graphics(f);
     case NPKVK_OP_CREATE_COMPUTE: return do_compute(f);

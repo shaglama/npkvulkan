@@ -55,6 +55,16 @@ static bool are_scopes(const int64_t *f) {
            refuse("no such stages or accesses");
 }
 
+/* A part of one of the two planes of an image, of which the second has half as many pixels each way. */
+static bool in_plane(const struct thing *t, int64_t plane, int64_t x, int64_t y, int64_t width, int64_t height) {
+    if (IN(plane, 1, 2) && plane_format(t->i.format, plane)) {
+        const int64_t w = t->i.width / plane, h = t->i.height / plane;
+        if (IN(x, 0, w) && IN(y, 0, h) && IN(width, 1, w - x) && IN(height, 1, h - y)) return true;
+    }
+    return refuse("%lld by %lld at %lld, %lld is not in plane %lld", (long long)width, (long long)height, (long long)x,
+                  (long long)y, (long long)plane);
+}
+
 /* how many images and buffers; then for each what barriers are of */
 static bool check_barriers(const int64_t *f, int64_t n) {
     if (n < 2 || !IN(f[0], 0, NPKVK_MOST_BARRIERS) || !IN(f[1], 0, NPKVK_MOST_BARRIERS) || n != 2 + 9 * f[0] + 5 * f[1])
@@ -159,10 +169,19 @@ static bool check_descriptors(const int64_t *f, int64_t n) {
                 (uint64_t)d[3] > (uniform ? l->maxUniformBufferRange : l->maxStorageBufferRange))
                 return refuse("a buffer at %lld", (long long)d[2]);
         } else {
-            if (!image_for(d[1], type == NPKVK_TYPE_STORAGE_IMAGE ? VK_IMAGE_USAGE_STORAGE_BIT
-                                                                 : VK_IMAGE_USAGE_SAMPLED_BIT))
-                return false;
-            if (type == NPKVK_TYPE_IMAGE_AND_SAMPLER && !find(d[4], SAMPLER)) return false;
+            const struct thing *t = image_for(d[1], type == NPKVK_TYPE_STORAGE_IMAGE ? VK_IMAGE_USAGE_STORAGE_BIT
+                                                                                     : VK_IMAGE_USAGE_SAMPLED_BIT);
+            if (!t) return false;
+            const struct thing *s = type == NPKVK_TYPE_IMAGE_AND_SAMPLER ? find(d[4], SAMPLER) : NULL;
+            if (type == NPKVK_TYPE_IMAGE_AND_SAMPLER && !s) return false;
+            /* An image with planes is looked at a plane at a time, or as a whole by a sampler with a matrix, which the
+             * layout has to have for good */
+            const bool planar = plane_format(t->i.format, 1), with_matrix = s && s->s.format;
+            if (planar ? !(IN(d[2], 1, 2) && !with_matrix) &&
+                             !(d[2] == 0 && with_matrix && s->s.format == t->i.format &&
+                               seen.layout->owner == place_of(s) + 1)
+                       : d[2] != 0 || with_matrix)
+                return refuse("binding %u is no way to look at this image", binding);
         }
     }
     seen.pushed |= here;
@@ -182,9 +201,6 @@ static bool can_draw(void) {
     return true;
 }
 
-static bool has_fields(int64_t n, int64_t wanted) {
-    return n == wanted || refuse("%lld fields instead of %lld", (long long)n, (long long)wanted);
-}
 static bool are_words(const int64_t *f, int n) {
     for (int i = 0; i < n; i++)
         if (!IN(f[i], 0, UINT32_MAX)) return refuse("%lld is no such number", (long long)f[i]);
@@ -192,9 +208,11 @@ static bool are_words(const int64_t *f, int n) {
 }
 
 /* A part of a buffer that has the pixels of a part of an image, `row` from one row to the next. */
-static bool check_pixels(const struct thing *image, int64_t buffer, uint32_t usage, int64_t offset, int64_t row,
-                         int64_t width, int64_t height) {
-    const int64_t bytes = pixel_bytes(image->i.format), step = bytes % 4 ? 4 : bytes;
+static bool check_pixels(uint32_t format, int64_t buffer, uint32_t usage, int64_t offset, int64_t row, int64_t width,
+                         int64_t height) {
+    const int64_t bytes = pixel_bytes(format);
+    if (!bytes) return refuse("this image is copied a plane at a time");
+    const int64_t step = bytes % 4 ? 4 : bytes;
     if (!IN(row, width, 65535) || offset % step || (bytes % 4 == 0 ? 0 : offset % bytes))
         return refuse("pixels at %lld, in rows of %lld", (long long)offset, (long long)row);
     return part_of_buffer(buffer, usage, offset, (row * (height - 1) + width) * bytes) != NULL;
@@ -264,23 +282,34 @@ bool check_frame_command(const int64_t *f, int64_t n) {
     case NPKVK_OP_COPY_TO_IMAGE:
         return outside() && has_fields(n, 9) && (t = image_for(f[3], VK_IMAGE_USAGE_TRANSFER_DST_BIT)) &&
                in_level(t, f[4], f[5], f[6], f[7], f[8]) &&
-               check_pixels(t, f[0], VK_BUFFER_USAGE_TRANSFER_SRC_BIT, f[1], f[2], f[7], f[8]);
+               check_pixels(t->i.format, f[0], VK_BUFFER_USAGE_TRANSFER_SRC_BIT, f[1], f[2], f[7], f[8]);
     case NPKVK_OP_COPY_FROM_IMAGE:
         return outside() && has_fields(n, 9) && (t = image_for(f[0], VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
                in_level(t, f[1], f[2], f[3], f[4], f[5]) &&
-               check_pixels(t, f[6], VK_BUFFER_USAGE_TRANSFER_DST_BIT, f[7], f[8], f[4], f[5]);
+               check_pixels(t->i.format, f[6], VK_BUFFER_USAGE_TRANSFER_DST_BIT, f[7], f[8], f[4], f[5]);
+    case NPKVK_OP_COPY_TO_PLANE:
+        return outside() && has_fields(n, 9) && (t = image_for(f[3], VK_IMAGE_USAGE_TRANSFER_DST_BIT)) &&
+               in_plane(t, f[4], f[5], f[6], f[7], f[8]) &&
+               check_pixels(plane_format(t->i.format, f[4]), f[0], VK_BUFFER_USAGE_TRANSFER_SRC_BIT, f[1], f[2], f[7],
+                            f[8]);
+    case NPKVK_OP_COPY_FROM_PLANE:
+        return outside() && has_fields(n, 9) && (t = image_for(f[0], VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) &&
+               in_plane(t, f[1], f[2], f[3], f[4], f[5]) &&
+               check_pixels(plane_format(t->i.format, f[1]), f[6], VK_BUFFER_USAGE_TRANSFER_DST_BIT, f[7], f[8], f[4],
+                            f[5]);
     case NPKVK_OP_COPY_IMAGE:
         if (!outside() || !has_fields(n, 8) || !(t = image_for(f[0], VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ||
             !(u = image_for(f[3], VK_IMAGE_USAGE_TRANSFER_DST_BIT)) || !in_level(t, 0, f[1], f[2], f[6], f[7]) ||
             !in_level(u, 0, f[4], f[5], f[6], f[7]))
             return false;
-        if (t == u || pixel_bytes(t->i.format) != pixel_bytes(u->i.format) ||
+        if (t == u || !pixel_bytes(t->i.format) || pixel_bytes(t->i.format) != pixel_bytes(u->i.format) ||
             aspect_of(t->i.format) != aspect_of(u->i.format))
             return refuse("these pixels don't go there");
         return true;
     case NPKVK_OP_CLEAR_IMAGE:
         if (!outside() || !has_fields(n, 3) || !(t = image_for(f[0], VK_IMAGE_USAGE_TRANSFER_DST_BIT))) return false;
-        return aspect_of(t->i.format) == VK_IMAGE_ASPECT_COLOR_BIT || refuse("depth is not cleared like this");
+        return (pixel_bytes(t->i.format) && aspect_of(t->i.format) == VK_IMAGE_ASPECT_COLOR_BIT) ||
+               refuse("this image is not cleared like that");
     case NPKVK_OP_STAGE:
         return has_fields(n, 4) && is_staged(f[0], f[1]) && part_of_buffer(f[2], ~0u, f[3], f[1]);
     case NPKVK_OP_TIMESTAMP:
@@ -459,7 +488,7 @@ static void do_pipeline(VkCommandBuffer c, const struct thing *t) {
     if (l->l.table) vk.vkCmdBindDescriptorSets(c, point(), l->l.layout, 1, 1, &drv.table_set, 0, NULL);
 }
 
-static void do_descriptors(VkCommandBuffer c, const int64_t *f) {
+static int do_descriptors(VkCommandBuffer c, const int64_t *f) {
     VkWriteDescriptorSet writes[NPKVK_MOST_PUSHED];
     VkDescriptorBufferInfo buffers[NPKVK_MOST_PUSHED];
     VkDescriptorImageInfo images[NPKVK_MOST_PUSHED];
@@ -483,20 +512,32 @@ static void do_descriptors(VkCommandBuffer c, const int64_t *f) {
             writes[i].pBufferInfo = &buffers[i];
         } else {
             const bool stored = type == NPKVK_TYPE_STORAGE_IMAGE;
+            const struct thing *s = type == NPKVK_TYPE_IMAGE_AND_SAMPLER ? the(d[4]) : NULL;
+            const VkImageView view = stored                    ? t->i.target
+                                     : d[2]                    ? t->i.planes[d[2] - 1]
+                                     : s && s->s.conversion ? converted_view(the(d[1]), s)
+                                                               : t->i.whole;
+            if (!view) return NPKVK_R_OUT_OF_MEMORY;
             images[i] = (VkDescriptorImageInfo){
-                .sampler = type == NPKVK_TYPE_IMAGE_AND_SAMPLER ? the(d[4])->s.sampler : VK_NULL_HANDLE,
-                .imageView = stored ? t->i.target : t->i.whole,
+                .sampler = s ? s->s.sampler : VK_NULL_HANDLE,
+                .imageView = view,
                 .imageLayout = stored ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL};
             writes[i].pImageInfo = &images[i];
         }
     }
     vk.vkCmdPushDescriptorSet(c, point(), layout_of(now.pipeline)->l.layout, 2, (uint32_t)f[0], writes);
+    return 0;
 }
 
-static VkBufferImageCopy pixels(const struct thing *image, int64_t offset, int64_t row, const int64_t *part) {
+/* `part`: the level, or, with `planar`, the plane; x, y, width and height */
+static VkBufferImageCopy pixels(const struct thing *image, bool planar, int64_t offset, int64_t row,
+                                const int64_t *part) {
+    const VkImageAspectFlags aspect = !planar        ? aspect_of(image->i.format)
+                                      : part[0] == 1 ? VK_IMAGE_ASPECT_PLANE_0_BIT
+                                                     : VK_IMAGE_ASPECT_PLANE_1_BIT;
     return (VkBufferImageCopy){.bufferOffset = (VkDeviceSize)offset,
                                .bufferRowLength = (uint32_t)row,
-                               .imageSubresource = {aspect_of(image->i.format), (uint32_t)part[0], 0, 1},
+                               .imageSubresource = {aspect, planar ? 0 : (uint32_t)part[0], 0, 1},
                                .imageOffset = {(int32_t)part[1], (int32_t)part[2], 0},
                                .imageExtent = {(uint32_t)part[3], (uint32_t)part[4], 1}};
 }
@@ -562,7 +603,7 @@ int do_frame_command(const int64_t *f, int64_t n) {
         vk.vkCmdPushConstants(c, l->l.layout, l->l.push_stages, (uint32_t)f[0], (uint32_t)f[1], f + 2);
         break;
     }
-    case NPKVK_OP_PUSH_DESCRIPTORS: do_descriptors(c, f); break;
+    case NPKVK_OP_PUSH_DESCRIPTORS: return do_descriptors(c, f);
     case NPKVK_OP_BIND_FRAME:
         now.frame_offset = (uint32_t)f[0];
         bind_frame_set(c);
@@ -587,15 +628,17 @@ int do_frame_command(const int64_t *f, int64_t n) {
         vk.vkCmdCopyBuffer(c, the(f[0])->b.buffer, the(f[2])->b.buffer, 1, &part);
         break;
     }
-    case NPKVK_OP_COPY_TO_IMAGE: {
+    case NPKVK_OP_COPY_TO_IMAGE:
+    case NPKVK_OP_COPY_TO_PLANE: {
         const struct thing *t = the(f[3]);
-        const VkBufferImageCopy part = pixels(t, f[1], f[2], f + 4);
+        const VkBufferImageCopy part = pixels(t, drv.op == NPKVK_OP_COPY_TO_PLANE, f[1], f[2], f + 4);
         vk.vkCmdCopyBufferToImage(c, the(f[0])->b.buffer, t->i.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &part);
         break;
     }
-    case NPKVK_OP_COPY_FROM_IMAGE: {
+    case NPKVK_OP_COPY_FROM_IMAGE:
+    case NPKVK_OP_COPY_FROM_PLANE: {
         const struct thing *t = the(f[0]);
-        const VkBufferImageCopy part = pixels(t, f[7], f[8], f + 1);
+        const VkBufferImageCopy part = pixels(t, drv.op == NPKVK_OP_COPY_FROM_PLANE, f[7], f[8], f + 1);
         vk.vkCmdCopyImageToBuffer(c, t->i.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, the(f[6])->b.buffer, 1, &part);
         break;
     }

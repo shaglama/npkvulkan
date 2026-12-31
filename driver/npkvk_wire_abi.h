@@ -41,6 +41,8 @@
 #define NPKVK_OP_COUNTERS          0x0111  /* reply: errors and warnings of the validation layer, pipelines made, descriptor sets made, nanoseconds of the last batch, pieces of memory, */
 /* things that are alive */
 #define NPKVK_OP_READ_MEMORY       0x0112  /* buffer, offset, bytes, place in the region for pictures: from a buffer that is mapped, and that the GPU is done with */
+#define NPKVK_OP_CREATE_YCBCR      0x0114  /* handle of a sampler, format, which matrix (YCBCR_*), whether all numbers are used, whether chroma lies between pixels in x, and in y, whether it is */
+/* linear: a sampler that gives the colours of such images */
 
 /* Frames */
 
@@ -52,7 +54,7 @@
 #define NPKVK_OP_VIEWPORT          0x0204  /* x, y, width and height of the viewport and of what may be drawn to */
 #define NPKVK_OP_BIND_PIPELINE     0x0205  /* pipeline */
 #define NPKVK_OP_PUSH_CONSTANTS    0x0206  /* offset, bytes; these, in whole words */
-#define NPKVK_OP_PUSH_DESCRIPTORS  0x0207  /* how many; for each binding and type, buffer or image, offset, bytes, sampler */
+#define NPKVK_OP_PUSH_DESCRIPTORS  0x0207  /* how many; for each binding and type, buffer or image, offset, bytes, sampler; `offset` is 1 or 2 for a plane of an image that has them */
 #define NPKVK_OP_BIND_FRAME        0x0208  /* where the numbers of this frame begin */
 #define NPKVK_OP_BIND_VERTICES     0x0209  /* binding, buffer, offset */
 #define NPKVK_OP_BIND_INDEX        0x020a  /* buffer, offset, bytes of an index */
@@ -68,6 +70,8 @@
 #define NPKVK_OP_TIMESTAMP         0x0214  /* number of the time */
 #define NPKVK_OP_READ_TIMES        0x0215  /* how many, reply: the last frame with times that is over, or 0, and these times in ticks */
 #define NPKVK_OP_MEMORY_BARRIER    0x0216  /* stages and accesses before, and after, for all of the memory: for images that were made in the place of others */
+#define NPKVK_OP_COPY_TO_PLANE     0x0217  /* buffer, offset, pixels from one row to the next, image, plane, x, y, width, height: in pixels of the plane */
+#define NPKVK_OP_COPY_FROM_PLANE   0x0218  /* image, plane, x, y, width, height, buffer, offset, pixels from one row to the next */
 
 /* Windows, and images that others show */
 
@@ -97,6 +101,10 @@
 #define NPKVK_TYPE_SAMPLED_IMAGE   3
 #define NPKVK_TYPE_STORAGE_IMAGE   4
 #define NPKVK_TYPE_IMAGE_AND_SAMPLER 5
+
+#define NPKVK_YCBCR_709            2  /* matrices, by Vulkan's numbers */
+#define NPKVK_YCBCR_601            3
+#define NPKVK_YCBCR_2020           4
 
 #define NPKVK_IN_VERTEX            1  /* stages of shaders */
 #define NPKVK_IN_FRAGMENT          16

@@ -66,6 +66,14 @@ assert there <= set(owner), f"without a work package: {sorted(there - set(owner)
 suites = {f"tests/{p.name}" for p in (ROOT / "tests").glob("wp*")}
 assert suites <= set(owner), f"without a work package: {sorted(suites - set(owner))}"
 
+# --- The milestones: every gate
+milestones = (ROOT / "roadmap/MILESTONES.md").read_text()
+told = set()
+for line in re.findall(r"^\| (`AT-VK-.*?) \|", milestones, re.M):
+    numbers = [int(n) for n in re.findall(r"AT-VK-(\d\d)", line)]
+    told |= {f"AT-VK-{n:02}" for n in (range(numbers[0], numbers[-1] + 1) if " to " in line else numbers)}
+assert told == gates, f"the milestones differ in {sorted(told ^ gates)}"
+
 # --- What the library may not have
 for path in (ROOT / "src").rglob("*.npk"):
     text = re.sub(r"//.*", "", path.read_text())

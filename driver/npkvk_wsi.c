@@ -671,9 +671,6 @@ void destroy_surface(struct surface *s) {
 
 /* --- Commands */
 
-static bool has_fields(int64_t n, int64_t wanted) {
-    return n == wanted || refuse("%lld fields instead of %lld", (long long)n, (long long)wanted);
-}
 bool check_surface_command(const int64_t *f, int64_t n) {
     const struct thing *t;
     switch (drv.op) {

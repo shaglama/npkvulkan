@@ -89,12 +89,57 @@ for data in pictures[1:]:
     assert off.max() <= 2.01 and (off > 1.01).mean() < 0.01, (off.max(), (off > 1.01).mean(), np.argwhere(off > 2.01)[:5])
 
 # --- Bytes that go there and come back, and what comes and goes (AT-VK-18)
-jobs = [("uploads", n) for n in range(6)] + [("sums", 0)] + [("churn", n) for n in range(16)]
+jobs = [("uploads", n) for n in range(6)] + [("sums", 0), ("helpers", 0), ("helpers", 1)] + [("churn", n) for n in range(16)]
 with ThreadPoolExecutor(6) as pool:
     answers = list(pool.map(lambda j: run(*j, level="O0" if j[1] == 0 else "O2").decode().splitlines(), jobs))
 for (mode, _), lines in zip(jobs, answers):
-    first = {"uploads": "true compared", "sums": "3000000 sums", "churn": "Presented: 0 things more there than here, highest true, places true, memories true"}[mode]
+    first = {"uploads": "true compared", "sums": "3000000 sums", "helpers": "8 counts", "churn": "Presented: 0 things more there than here, highest true, places true, memories true"}[mode]
     assert lines[0] == first and lines[1].startswith(QUIET) and len(lines) == 2, (mode, lines)
+
+
+# --- Pictures of video (AT-VK-25), by the formulas of ITU-R BT.601, BT.709 and BT.2020
+def video(n: int) -> np.ndarray:
+    """The picture number n of the program's row of them, from the numbers of its planes"""
+    deep, linear = n & 1, n >= 12
+    full = bool(n & 2) and not linear
+    kr, kb = [(0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593)][(0 if n >= 20 else 1) if linear else n // 4]
+    y, x = np.mgrid[0:64, 0:64]
+    luma = (x * 4 + y) % 256 if full else 16 + (x * 7 + y * 3) % 220
+    cy, cx = np.mgrid[0:32, 0:32]
+    planes = []
+    for odd in 0, 1:
+        k = cx * (4 + 3 * odd) + cy * 2 if linear else cx + cy * 5 + odd * 40
+        planes.append(16 + k % 225 if linear else (k * 9 % 256 if full else 16 + k * 9 % 225))
+    times, most = (4, 1023) if deep else (1, 255)
+    if linear:
+        # Where a pixel is among the samples, which are clamped at the edges
+        at = lambda v, between: np.clip((v - 0.5) / 2 if between else v / 2, 0, 31)
+        u, v = at(np.arange(64), n & 2), at(np.arange(64), n & 4)
+        across = [np.stack([np.interp(u, np.arange(32), r) for r in p]) for p in planes]
+        rows = [np.stack([np.interp(v, np.arange(32), c) for c in p.T], -1) for p in across]
+    else:
+        # A sample lies on every second pixel, and one between two of them takes the next
+        rows = [p[np.minimum((y + 1) // 2, 31), np.minimum((x + 1) // 2, 31)] for p in planes]
+    if full:
+        a, (cb, cr) = luma * times / most, [(p * times - 128 * times) / most for p in rows]
+    else:
+        a, (cb, cr) = (luma - 16) / 219, [(p - 128) / 224 for p in rows]
+    r, b = a + 2 * (1 - kr) * cr, a + 2 * (1 - kb) * cb
+    g = (a - kr * r - kb * b) / (1 - kr - kb)
+    return np.round(np.clip(np.stack([b, g, r], -1), 0, 1) * 255)
+
+
+out = run("video")
+shots = np.frombuffer(out[:28 * 32768], np.uint8).reshape(28, 64, 128, 4)[..., :3]
+assert out[28 * 32768:].decode().split("\n")[0] == "16 by samplers" and QUIET in out[28 * 32768:].decode(), out[28 * 32768:]
+worst = 0.0
+for n in range(28):
+    ideal = video(n)
+    for side in 0, 1:
+        off = np.abs(shots[n][:, 64 * side:][:, :64] - ideal).max()
+        worst = max(worst, off)
+        # lavapipe mixes 8 bits with weights of 8 bits, and the matrix makes twice as much of what is lost
+        assert off <= (2 if n >= 12 else 1), (n, "shader" if side else "sampler", off, np.argwhere(np.abs(shots[n][:, 64 * side:][:, :64] - ideal).max(-1) > 1.01)[:4])
 
 # --- Windows (AT-VK-19, AT-VK-20)
 colour = lambda n: bytes(round(v * 4 * 255 / 1024) for v in (n * 20 % 256, n * 90 % 256, n * 50 % 256))
@@ -182,4 +227,4 @@ with tempfile.TemporaryDirectory(dir=program.folder) as folder:
 poll, _, empty, _, frame = map(int, re.findall(r"\d+", run("expense", 11000, validation=False).decode()))
 assert empty <= 1.5 * poll and frame <= 333_000, (poll, empty, frame)
 print(f"WP-23 PASS: the scene is the same at -O0 and -O2, and within {np.abs(np.frombuffer(pictures[1], np.uint8).reshape(HEIGHT, WIDTH, 4) - want).max():.0f}/255 of its formula; {shown} frames in windows; images for others: {pools}; "
-      f"5 losses and 14 lies are found out, and the next context draws the same picture. A call takes {empty / 1000:.0f} us, and a frame {frame / 1000:.0f} us more than its driver needs")
+      f"28 pictures of video are within {worst:.0f}/255 of ITU's formulas; 5 losses and 14 lies are found out, and the next context draws the same picture. A call takes {empty / 1000:.0f} us, and a frame {frame / 1000:.0f} us more than its driver needs")

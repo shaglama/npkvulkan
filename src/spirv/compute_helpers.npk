@@ -1,0 +1,207 @@
+mod:compute_helpers;
+
+// Compute shaders, a little above single instructions: buffers of whole numbers, loops and variables. And what is wanted most often, sums of all numbers up to each one, over any count of them, with as many
+// invocations at the same time as the device likes.
+use "../contracts/handles.npk".{VkLayoutId, VkPipelineId, pack_handle};
+use "../contracts/types_limits.npk".*;
+use "../contracts/wire_opcodes.npk".{TYPE_STORAGE};
+use "../encode/cmd_stream.npk".*;
+use "../sync_graph/render_graph.npk".*;
+use "./spirv_builder.npk".*;
+
+fixed uint32:SPV_VARIABLE = 59u32;
+pub fixed int64:MOST_KERNEL_BUFFERS = 8i64;
+pub fixed int64:MOST_KERNEL_VARIABLES = 8i64;
+
+pub struct:Kernel = {
+    SpirvBuilder:b;
+    uint32:number; uint32:bit;              // the types of whole numbers and of conditions
+    uint32:invocation;
+    uint32:pushed;                          // push constants, whole numbers one behind the other, or 0
+    int64:buffer_count;
+    uint32[8]:buffers;
+    uint32[8]:variables;
+    uint32:main_id;
+    uint32[3]:local;
+};
+
+// Begins one with so many invocations in a workgroup, storage buffers as the bindings of set 2 from 0 on, words of push constants, and variables, which begin with anything.
+pub func:begin_kernel = Kernel(uint32[3]:local, int64:buffers, int64:push_words, int64:variables) never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    uint32:nothing = raw op_type_void(@b);
+    uint32:number = raw op_type_int(@b, 32u32, false);
+    uint32:three = raw op_type_vector(@b, number, 3u32);
+    uint32[1]:zero = [0u32];
+    uint32[1]:all = [raw op_type_runtime_array(@b, number, 4u32)];
+    uint32:block = raw op_type_block(@b, all[0i64...1i64], zero[0i64...1i64]);
+    uint32[8]:found = [];
+    int64:n = is (buffers > MOST_KERNEL_BUFFERS) : MOST_KERNEL_BUFFERS : buffers;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { found[i] = raw op_resource(@b, CLASS_STORAGE_BUFFER, block, 2u32, i =>! uint32); i = i + 1i64; }
+    uint32:pushed = 0u32;
+    if (push_words > 0i64) {
+        uint32[32]:members = [];
+        uint32[32]:offsets = [];
+        int64:w = is (push_words > 32i64) : 32i64 : push_words;
+        i = 0i64;
+        while (i < w) decreases (w - i) { members[i] = number; offsets[i] = (4i64 * i) =>! uint32; i = i + 1i64; }
+        pushed = raw op_variable(@b, CLASS_PUSH_CONSTANT, raw op_type_block(@b, members[0i64...w], offsets[0i64...w]));
+    }
+    uint32:invocation = raw op_builtin(@b, CLASS_INPUT, three, BUILTIN_GLOBAL_INVOCATION);
+    uint32[1]:none = [nothing];
+    uint32:main_id = raw op_function(@b, nothing, raw op_type_function(@b, none[0i64...1i64]));
+    drop op_label(@b, raw new_id(@b));
+    uint32[8]:v = [];
+    uint32:place = raw op_type_pointer(@b, CLASS_FUNCTION, number);
+    i = 0i64;
+    while ((i < variables) && (i < MOST_KERNEL_VARIABLES)) decreases (MOST_KERNEL_VARIABLES - i) { v[i] = raw op1(@b, SPV_VARIABLE, place, CLASS_FUNCTION); i = i + 1i64; }
+    uint32:bit = raw op_type_bool(@b);
+    pass Kernel{ b: move(b), number: number, bit: bit, invocation: invocation, pushed: pushed, buffer_count: n, buffers: found, variables: v, main_id: main_id, local: local };
+};
+
+pub func:kernel_const = uint32(Kernel->:k, int64:v) never fails { pass (raw op_const_u32(@k.b, (v & 4294967295i64) =>! uint32)); };
+// Which invocation this is, along an axis (0 to 2).
+pub func:kernel_invocation = uint32(Kernel->:k, int64:axis) never fails {
+    uint32:three = raw op_type_vector(@k.b, k.number, 3u32);
+    pass (raw op2(@k.b, SPV_EXTRACT, k.number, raw op1(@k.b, SPV_LOAD, three, k.invocation), axis =>! uint32));
+};
+pub func:kernel_pushed = uint32(Kernel->:k, int64:word) never fails {
+    uint32:at = raw op_type_pointer(@k.b, CLASS_PUSH_CONSTANT, k.number);
+    pass (raw op1(@k.b, SPV_LOAD, k.number, raw op2(@k.b, SPV_ACCESS_CHAIN, at, k.pushed, raw kernel_const(k, word))));
+};
+func:element = uint32(Kernel->:k, int64:which, uint32:index) never fails {
+    uint32:at = raw op_type_pointer(@k.b, CLASS_STORAGE_BUFFER, k.number);
+    pass (raw op3(@k.b, SPV_ACCESS_CHAIN, at, k.buffers[which], raw kernel_const(k, 0i64), index));
+};
+pub func:kernel_load = uint32(Kernel->:k, int64:which, uint32:index) never fails { pass (raw op1(@k.b, SPV_LOAD, k.number, raw element(k, which, index))); };
+pub func:kernel_store = NIL(Kernel->:k, int64:which, uint32:index, uint32:value) never fails { drop effect2(@k.b, SPV_STORE, raw element(k, which, index), value); pass NIL; };
+pub func:kernel_get = uint32(Kernel->:k, int64:variable) never fails { pass (raw op1(@k.b, SPV_LOAD, k.number, k.variables[variable])); };
+pub func:kernel_set = NIL(Kernel->:k, int64:variable, uint32:value) never fails { drop effect2(@k.b, SPV_STORE, k.variables[variable], value); pass NIL; };
+// SPV_I_ADD, SPV_I_MUL and others of two whole numbers
+pub func:kernel_math = uint32(Kernel->:k, uint32:op, uint32:x, uint32:y) never fails { pass (raw op2(@k.b, op, k.number, x, y)); };
+pub func:kernel_min = uint32(Kernel->:k, uint32:x, uint32:y) never fails { pass (raw op3(@k.b, SPV_SELECT, k.number, raw op2(@k.b, SPV_U_LESS, k.bit, x, y), x, y)); };
+
+#[derive(Copy)]
+pub struct:KernelLoop = { int64:variable; uint32:head; uint32:more; uint32:done; };
+// Counts a variable from one number up to another, which doesn't belong to it. What is written until end_loop is done each time.
+pub func:begin_loop = KernelLoop(Kernel->:k, int64:variable, uint32:from, uint32:to) never fails {
+    KernelLoop:l = KernelLoop{ variable: variable, head: raw new_id(@k.b), more: raw new_id(@k.b), done: raw new_id(@k.b) };
+    uint32:test = raw new_id(@k.b);
+    uint32:body = raw new_id(@k.b);
+    drop kernel_set(k, variable, from);
+    drop effect1(@k.b, SPV_BRANCH, l.head);
+    drop op_label(@k.b, l.head);
+    drop effect3(@k.b, SPV_LOOP_MERGE, l.done, l.more, 0u32);
+    drop effect1(@k.b, SPV_BRANCH, test);
+    drop op_label(@k.b, test);
+    drop effect3(@k.b, SPV_BRANCH_IF, raw op2(@k.b, SPV_U_LESS, k.bit, raw kernel_get(k, variable), to), body, l.done);
+    drop op_label(@k.b, body);
+    pass l;
+};
+pub func:end_loop = NIL(Kernel->:k, KernelLoop:l) never fails {
+    drop effect1(@k.b, SPV_BRANCH, l.more);
+    drop op_label(@k.b, l.more);
+    drop kernel_set(k, l.variable, raw kernel_math(k, SPV_I_ADD, raw kernel_get(k, l.variable), raw kernel_const(k, 1i64)));
+    drop effect1(@k.b, SPV_BRANCH, l.head);
+    drop op_label(@k.b, l.done);
+    pass NIL;
+};
+
+// The module. The size of a workgroup is given by constants, as Vulkan 1.3 wants it.
+pub func:finish_kernel = List<uint32>(Kernel->:k) never fails {
+    drop effect0(@k.b, SPV_RETURN);
+    drop op_function_end(@k.b);
+    uint32[10]:used = [];
+    int64:n = 0i64;
+    while (n < k.buffer_count) decreases (k.buffer_count - n) { used[n] = k.buffers[n]; n = n + 1i64; }
+    used[n] = k.invocation;
+    n = n + 1i64;
+    if (k.pushed != 0u32) { used[n] = k.pushed; n = n + 1i64; }
+    drop op_entry_point(@k.b, MODEL_COMPUTE, k.main_id, "main", used[0i64...n]);
+    uint32[3]:size = [raw op_const_u32(@k.b, k.local[0i64]), raw op_const_u32(@k.b, k.local[1i64]), raw op_const_u32(@k.b, k.local[2i64])];
+    drop op_execution_mode(@k.b, k.main_id, MODE_LOCAL_SIZE_ID, size[0i64...3i64]);
+    pass (raw spirv_words(@k.b));
+};
+
+// How many workgroups there have to be for so many invocations.
+pub func:groups_for = int64(int64:count, int64:local) pure never fails { pass (is (count <= 0i64) : 0i64 : ((count - 1i64) / local) + 1i64); };
+
+// --- Sums of all numbers up to each one, modulo 2^32
+
+// The numbers are in blocks, one for each invocation. First each block is summed up by itself, then one invocation makes sums of these sums, and then each block begins with its own of them.
+// Bindings: 0 the numbers, 1 the sums, 2 one number for each block. Pushed: how many numbers there are, and how many of them make a block.
+#[derive(Copy)]
+pub enum:PrefixStage = { Reduce; Scan; Apply; };
+pub fixed int64:PREFIX_LOCAL = 16i64;           // invocations in a workgroup of the first and the last stage
+
+pub func:prefix_sum_module = List<uint32>(PrefixStage:stage) never fails {
+    uint32[3]:one = [1u32, 1u32, 1u32];
+    uint32[3]:some = [16u32, 1u32, 1u32];
+    Kernel:k = raw begin_kernel(is (stage == PrefixStage.Scan) : one : some, 3i64, 2i64, 2i64);
+    uint32:count = raw kernel_pushed(@k, 0i64);
+    uint32:size = raw kernel_pushed(@k, 1i64);
+    uint32:zero = raw kernel_const(@k, 0i64);
+    uint32:n1 = raw kernel_const(@k, 1i64);
+    if (stage == PrefixStage.Scan) {
+        // Blocks: the numbers, divided by the size and rounded up
+        uint32:blocks = raw kernel_math(@k, SPV_U_DIV, raw kernel_math(@k, SPV_I_SUB, raw kernel_math(@k, SPV_I_ADD, count, size), n1), size);
+        drop kernel_set(@k, 1i64, zero);
+        KernelLoop:l = raw begin_loop(@k, 0i64, zero, blocks);
+        uint32:i = raw kernel_get(@k, 0i64);
+        uint32:mine = raw kernel_load(@k, 2i64, i);
+        uint32:before = raw kernel_get(@k, 1i64);
+        drop kernel_store(@k, 2i64, i, before);
+        drop kernel_set(@k, 1i64, raw kernel_math(@k, SPV_I_ADD, before, mine));
+        drop end_loop(@k, l);
+        pass (raw finish_kernel(@k));
+    }
+    uint32:block = raw kernel_invocation(@k, 0i64);
+    // Invocations beyond the last block find that they begin at the end, and do nothing
+    uint32:from = raw kernel_min(@k, raw kernel_math(@k, SPV_I_MUL, block, size), count);
+    uint32:to = raw kernel_min(@k, raw kernel_math(@k, SPV_I_ADD, from, size), count);
+    KernelLoop:whole = raw begin_loop(@k, 0i64, from, raw kernel_min(@k, raw kernel_math(@k, SPV_I_ADD, from, n1), to));        // once, or not at all
+    drop kernel_set(@k, 1i64, is (stage == PrefixStage.Apply) : (raw kernel_load(@k, 2i64, block)) : zero);
+    drop end_loop(@k, whole);
+    KernelLoop:l = raw begin_loop(@k, 0i64, from, to);
+    uint32:i = raw kernel_get(@k, 0i64);
+    uint32:sum = raw kernel_math(@k, SPV_I_ADD, raw kernel_get(@k, 1i64), raw kernel_load(@k, 0i64, i));
+    drop kernel_set(@k, 1i64, sum);
+    if (stage == PrefixStage.Apply) { drop kernel_store(@k, 1i64, i, sum); }
+    drop end_loop(@k, l);
+    if (stage == PrefixStage.Reduce) {
+        KernelLoop:last = raw begin_loop(@k, 0i64, from, raw kernel_min(@k, raw kernel_math(@k, SPV_I_ADD, from, n1), to));
+        drop kernel_store(@k, 2i64, block, raw kernel_get(@k, 1i64));
+        drop end_loop(@k, last);
+    }
+    pass (raw finish_kernel(@k));
+};
+
+pub struct:PrefixSum = { VkPipelineId:reduce; VkPipelineId:scan; VkPipelineId:apply; int64:block; };
+// How many bytes the third buffer needs.
+pub func:prefix_scratch_bytes = int64(int64:count, int64:block) pure never fails { pass (4i64 * (raw groups_for(count, block))); };
+
+// Three passes for `count` numbers. The buffers are of the caller, and all for storage.
+pub func:add_prefix_sum = NIL(RenderGraph->:g, PrefixSum->:p, int64:numbers, int64:sums, int64:scratch, int64:count) never fails {
+    int64:blocks = raw groups_for(count, p.block);
+    int64[3]:stage = [raw pack_handle(p.reduce.slot, p.reduce.gen), raw pack_handle(p.scan.slot, p.scan.gen), raw pack_handle(p.apply.slot, p.apply.gen)];
+    uint8[8]:pushed = [];
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { pushed[i] = ((count >> (8i64 * i)) & 255i64) =>! uint8; pushed[4i64 + i] = ((p.block >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    PushedDescriptor[3]:d = [PushedDescriptor{ binding: 0i64, type: TYPE_STORAGE, thing: numbers, offset: 0i64, bytes: 4i64 * count, sampler: 0i64 },
+                             PushedDescriptor{ binding: 1i64, type: TYPE_STORAGE, thing: sums, offset: 0i64, bytes: 4i64 * count, sampler: 0i64 },
+                             PushedDescriptor{ binding: 2i64, type: TYPE_STORAGE, thing: scratch, offset: 0i64, bytes: 4i64 * blocks, sampler: 0i64 }];
+    i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        drop add_compute_pass(g);
+        if (i != 1i64) { drop pass_uses_buffer(g, numbers, STAGE_COMPUTE, ACCESS_STORAGE_READ); }
+        drop pass_uses_buffer(g, scratch, STAGE_COMPUTE, is (i == 0i64) : ACCESS_STORAGE_WRITE : (is (i == 1i64) : ACCESS_STORAGE_READ | ACCESS_STORAGE_WRITE : ACCESS_STORAGE_READ));
+        if (i == 2i64) { drop pass_uses_buffer(g, sums, STAGE_COMPUTE, ACCESS_STORAGE_WRITE); }
+        drop cmd_bind_pipeline(@g.commands, stage[i]);
+        drop cmd_push_constants(@g.commands, 0i64, pushed[0i64...8i64]);
+        drop graph_push_descriptors(g, d[0i64...3i64]);
+        drop cmd_dispatch(@g.commands, is (i == 1i64) : 1i64 : (raw groups_for(blocks, PREFIX_LOCAL)), 1i64, 1i64);
+        drop end_pass(g);
+        i = i + 1i64;
+    }
+    pass NIL;
+};

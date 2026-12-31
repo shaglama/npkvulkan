@@ -30,7 +30,7 @@ build()             # with all warnings as errors, and optimized
 path = build("--sanitize", "--fault-inject")
 
 program = Program(ROOT / "tests/wp12_spirv.npk")
-quad_vertex, colour_fragment, image_fragment, two_colour_fragment, sum_compute = [data[:-32] for *_, data in program.batch([], [(1, i, 256, b"") for i in range(5)])]
+quad_vertex, colour_fragment, image_fragment, two_colour_fragment, sum_compute, pushed_fragment = [data[:-32] for *_, data in program.batch([], [(1, i, 256, b"") for i in range(6)])]
 
 
 class Scene:
@@ -263,6 +263,17 @@ frame, things = draw(s)
 d.good(*frame, frame=True)
 d.finish()
 t = things
+NV12 = W["FORMAT_NV12"]
+video = s.image(NV12, 16, 8, W["IMAGE_SAMPLED"] | W["IMAGE_COPY_TO"])
+matrix, plain = s.new(), s.new()
+d.good(cmd("CREATE_YCBCR", matrix, NV12, W["YCBCR_709"], 0, 0, 0, 1), cmd("CREATE_SAMPLER", plain, 0, 2, 0))
+looks = [s.new(), s.new()]
+for look, always in zip(looks, (matrix, 0)):
+    d.good(cmd("CREATE_LAYOUT", look, 8, W["IN_VERTEX"], 0, 2, always, W["TYPE_STORAGE"] | W["IN_VERTEX"] << 32, W["TYPE_IMAGE_AND_SAMPLER"] | 1 << 16 | W["IN_FRAGMENT"] << 32))
+by_matrix, by_hand = (s.graphics(look, quad_vertex, pushed_fragment, BGRA) for look in looks)
+look_at = lambda pipeline, image, plane, sampler: [*cmd("BIND_PIPELINE", pipeline), *cmd("PUSH_DESCRIPTORS", 1, 1 | W["TYPE_IMAGE_AND_SAMPLER"] << 32, image, plane, 0, sampler)]
+for right in look_at(by_matrix, video, 0, matrix), look_at(by_hand, video, 1, plain), look_at(by_hand, video, 2, plain), look_at(by_hand, t["picture"], 0, plain):
+    d.good(right, frame=True)
 wrong: list[tuple[str, list[int]]] = [
     ("bad handle", cmd("DESTROY", handle(9999))), ("bad handle", cmd("DESTROY", handle(1, 2))), ("bad handle", cmd("DESTROY", handle(70000))), ("bad handle", cmd("DESTROY", 0)),
     ("bad handle", cmd("CREATE_SAMPLER", handle(1), 0, 0, 0)), ("bad handle", cmd("CREATE_SAMPLER", handle(65536), 0, 0, 0)), ("bad handle", cmd("CREATE_SAMPLER", handle(500, 0), 0, 0, 0)),
@@ -294,7 +305,13 @@ wrong: list[tuple[str, list[int]]] = [
     ("of a buffer of", cmd("COPY_FROM_IMAGE", t["target"], 0, 0, 0, WIDTH, HEIGHT, t["back"], 4, WIDTH)), ("don't go there", cmd("COPY_IMAGE", t["target"], 0, 0, t["picture"], 0, 0, 4, 4)),
     ("shared memory", cmd("STAGE", SHM - 8, 16, t["quads"], 0)), ("shared memory", cmd("STAGE", 0, 16, t["quads"], 0)), ("of a buffer of", cmd("STAGE", STAGING, 16, t["quads"], 4090)), ("no time", cmd("TIMESTAMP", 64)), ("no viewport", [*cmd("BEGIN_RENDERING", 0, 0, WIDTH, HEIGHT, 1, t["depth"], 1, 0, t["target"], 0, 0, 0), *cmd("BIND_PIPELINE", t["solid"]),
                                                 *cmd("PUSH_DESCRIPTORS", 1, W["TYPE_STORAGE"] << 32, t["quads"], 0, 4096, 0), *cmd("DRAW", 4, 1, 0, 0)]),
-    ("0 times", cmd("READ_TIMES", 0, REPLY)), ("no fault", [W["OP_FAULT"] | 2 << 32]),
+    ("0 times", cmd("READ_TIMES", 0, REPLY)),
+    *(("no way to look", look_at(*look)) for look in [(by_matrix, video, 1, matrix), (by_matrix, video, 0, plain), (by_hand, video, 0, plain), (by_hand, video, 3, plain), (by_hand, video, 0, matrix), (by_hand, t["picture"], 1, plain),
+                                                      (by_hand, t["picture"], 0, matrix), (by_matrix, t["picture"], 0, matrix)]),
+    ("a plane at a time", cmd("COPY_TO_IMAGE", t["texels"], 0, 16, video, 0, 0, 0, 16, 8)), ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 16, video, 0, 0, 0, 16, 8)),
+    ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 16, video, 2, 0, 0, 16, 4)), ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 16, video, 1, 0, 1, 16, 8)), ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 8, t["picture"], 1, 0, 0, 8, 8)),
+    ("pixels at", cmd("COPY_TO_PLANE", t["texels"], 2, 16, video, 1, 0, 0, 16, 8)), ("to be sampled", cmd("TABLE_IMAGE", 1, video, 1)), ("with planes", cmd("CREATE_IMAGE", handle(500), NV12, 15, 8, 1, 4, 0, REPLY)),
+    ("with planes", cmd("CREATE_IMAGE", handle(500), NV12, 16, 8, 1, 16, 0, REPLY)), ("no such matrix", cmd("CREATE_YCBCR", handle(500), BGRA, 2, 0, 0, 0, 0)), ("no such matrix", cmd("CREATE_YCBCR", handle(500), NV12, 5, 0, 0, 0, 0)), ("no fault", [W["OP_FAULT"] | 2 << 32]),
 ]
 wrong[wrong.index(next(w for w in wrong if w[0] == "don't go there"))] = "not one for", cmd("COPY_IMAGE", t["target"], 0, 0, t["quads"] and t["depth"], 0, 0, 4, 4)
 before, after = cmd("DESTROY", t["two"]), cmd("CREATE_SAMPLER", handle(600), 1, 1, 1)
@@ -304,7 +321,7 @@ for why, one in wrong:
         d.batch(before, after, one, frame=True)
         others.append((why, one))
     except Refused as r:
-        if not (why in str(r) and f"command { {'still open': 3, 'no viewport': 5}.get(why, 2)} " in str(r)):
+        if not (why in str(r) and f"command { {'still open': 3, 'no viewport': 5, 'no way to look': 3}.get(why, 2)} " in str(r)):
             others.append((why, str(r)))
 assert not others, others
 for why, call in [("no such call", lambda: d.call(4)), ("not in their place", lambda: d.call(1, 5)), ("whole words", lambda: d.call(1, b"1234567", 0)), ("is at", lambda: d.call(1, b"", 1)),

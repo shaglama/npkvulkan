@@ -41,11 +41,11 @@ def assembled(text: str) -> bytes:
 
 # --- What is made here
 subprocess.run([sys.executable, "-B", ROOT / "scripts/spirv_table.py", "--check"], check=True)
-made = [data[:-32] for *_, data in program.batch([], [(1, i, 256, b"") for i in range(6)], both=True)]
+made = [data[:-32] for *_, data in program.batch([], [(1, i, 256, b"") for i in range(9)], both=True)]
 for i, module in enumerate(made):
     assert khronos(module), i
 said = check(made, both=True)
-assert [s[0] for s in said] == ["None"] * 6 and [s[2] for s in said] == [1, 16, 16, 16, 32, 16] and said[0][3] == 8 and [s[6] for s in said] == [1, 0, 0, 0, 0, 0], said
+assert [s[0] for s in said] == ["None"] * 9 and [s[2] for s in said] == [1, 16, 16, 16, 32, 16, 32, 32, 32] and [s[3] for s in said] == [8, 0, 0, 0, 0, 0, 8, 8, 8] and [s[6] for s in said] == [1] + [0] * 8, said
 
 # --- What others make
 with zipfile.ZipFile(ROOT / "tests/data/npkshader_modules.zip") as file:

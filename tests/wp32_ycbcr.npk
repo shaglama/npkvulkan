@@ -1,0 +1,78 @@
+mod:wp32_ycbcr;
+
+use "../src/contracts/types_limits.npk".*;
+use "../src/contracts/wire_opcodes.npk".*;
+use "../src/encode/cmd_stream.npk".*;
+use "../src/encode/ycbcr_sampler.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:matrix = YcbcrMatrix(int64:n) pure never fails { pick (n) { (0i64) { pass YcbcrMatrix.Bt601; }, (1i64) { pass YcbcrMatrix.Bt709; }, (*) { pass YcbcrMatrix.Bt2020; } } };
+func:desc = YcbcrDesc(int64:k) pure never fails {
+    pass YcbcrDesc{ format: is ((k & 1i64) == 0i64) : FORMAT_NV12 : FORMAT_P010, full_range: (k & 2i64) != 0i64, between_x: (k & 4i64) != 0i64, between_y: (k & 8i64) != 0i64, linear: (k & 16i64) != 0i64,
+                    matrix: raw matrix(k >> 5i64) };
+};
+
+// Cases: 1 quotients, as pairs of numbers; 2 a kind of picture, from 0 to 95: its matrix, its number, and its sampler on the wire; 3 how much the second plane is shifted.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) unbounded {
+        Case:c = raw case_at(b, at);
+        Out:o = raw out_make();
+        int64:p = c.from;
+        pick (c.n[0i64]) {
+            (1i64) { while (p + 16i64 <= c.to) decreases (c.to - p) { drop put64(@o, (raw bits_of_ratio(raw get64(b, p), raw get64(b, p + 8i64))) => int64); p = p + 16i64; } },
+            (2i64) {
+                YcbcrDesc:d = raw desc(c.n[1i64]);
+                uint32[12]:r = raw ycbcr_rows(d);
+                int64:i = 0i64;
+                while (i < 12i64) decreases (12i64 - i) { drop put64(@o, r[i] => int64); i = i + 1i64; }
+                drop put64(@o, raw ycbcr_key(d));
+                CmdEncoder:e = raw cmd_encoder();
+                drop encode_ycbcr(@e, 99i64, d);
+                i = 0i64;
+                while (i < e.words.count) decreases (e.words.count - i) { drop put64(@o, e.words[i]); i = i + 1i64; }
+            },
+            (*) { drop put64(@o, (raw ycbcr_shift(false, c.n[1i64])) => int64); drop put64(@o, (raw ycbcr_shift(true, c.n[1i64])) => int64); }
+        }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_rows = int32() never fails {
+    int64:k = raw veil_int(1i64, 0i64, 95i64);
+    uint32[12]:r = raw ycbcr_rows(raw desc(k));
+    if (r[0i64] == 5u32) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); exit 0i32; }
+    exit raw proof_rows();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

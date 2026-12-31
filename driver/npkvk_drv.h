@@ -40,6 +40,11 @@ struct thing {
         struct {
             VkImage image;
             VkImageView whole, target, second; /* all levels; the first one; that in the second format */
+            VkImageView planes[2];             /* of an image that has two instead */
+            struct {
+                uint32_t sampler; /* its place, plus 1 */
+                VkImageView view;
+            } converted[4]; /* as the samplers with a matrix see it */
             uint32_t format, second_format, width, height, levels, usage;
             bool foreign; /* of a swapchain, which destroys it */
             uint32_t pool; /* the pool that it is of, plus 1, or 0 */
@@ -52,6 +57,7 @@ struct thing {
         struct {
             VkSampler sampler;
             VkSamplerYcbcrConversion conversion;
+            uint32_t format; /* of the images that it is for, when it has one */
         } s;
         struct {
             VkPipelineLayout layout;
@@ -172,6 +178,9 @@ void destroy_thing(struct thing *t);
 /* The bytes of a pixel, or 0 for a format that the wire has no use for. */
 uint32_t pixel_bytes(uint32_t format);
 VkImageAspectFlags aspect_of(uint32_t format);
+/* The format of one of the two planes of such an image, or 0. */
+uint32_t plane_format(uint32_t format, int64_t plane);
+VkImageView converted_view(struct thing *image, const struct thing *sampler);
 /* Where a part of a buffer is mapped, or NULL. */
 uint8_t *mapped(const struct thing *buffer);
 int flush_part(const struct thing *buffer, uint64_t offset, uint64_t bytes, bool from_gpu);
@@ -218,5 +227,8 @@ static inline float float_of(int64_t word) {
     return f;
 }
 #define IN(v, least, most) ((v) >= (least) && (v) <= (most))
+static inline bool has_fields(int64_t n, int64_t wanted) {
+    return n == wanted || refuse("%lld fields instead of %lld", (long long)n, (long long)wanted);
+}
 
 #endif

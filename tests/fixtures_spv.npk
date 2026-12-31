@@ -1,6 +1,7 @@
 mod:fixtures_spv;
 
 // The shaders that the tests of this repository draw with. It ships none: those of the user interface are npkrender-gpu's.
+use "../src/spirv/compute_helpers.npk".*;
 use "../src/spirv/spirv_builder.npk".*;
 
 pub fixed uint32:F_0 = 0u32;
@@ -229,10 +230,40 @@ pub func:pushed_fragment = List<uint32>() never fails {
     uint32[4]:interface = [picture, colour, where_in, out];
     pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...4i64]));
 };
+// Colours of two planes, bindings 1 and 2 of set 2, by a matrix whose twelve numbers are given; the second plane is shifted.
+pub func:planes_fragment = List<uint32>(uint32[12]:rows, uint32:shift_x, uint32:shift_y) never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    Types:t = raw types_of(@b);
+    uint32:sampled = raw op_type_sampled_image(@b, raw op_type_image_2d(@b, t.f32, false, 0u32));
+    uint32:first = raw op_resource(@b, CLASS_UNIFORM_CONSTANT, sampled, 2u32, 1u32);
+    uint32:second = raw op_resource(@b, CLASS_UNIFORM_CONSTANT, sampled, 2u32, 2u32);
+    uint32:where_in = raw op_location(@b, CLASS_INPUT, t.vec2, 1u32);
+    uint32:out = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    drop op_label(@b, raw new_id(@b));
+    uint32:at = raw op1(@b, SPV_LOAD, t.vec2, where_in);
+    uint32[3]:shift = [t.vec2, raw op_const_f32(@b, shift_x), raw op_const_f32(@b, shift_y)];
+    uint32:y = raw op2(@b, SPV_EXTRACT, t.f32, raw op2(@b, SPV_SAMPLE, t.vec4, raw op1(@b, SPV_LOAD, sampled, first), at), 0u32);
+    uint32:c = raw op2(@b, SPV_SAMPLE, t.vec4, raw op1(@b, SPV_LOAD, sampled, second), raw op2(@b, SPV_F_ADD, t.vec2, at, raw op_const_composite(@b, shift[0i64...3i64])));
+    uint32:n1 = raw op_const_f32(@b, F_1);
+    uint32[4]:parts = [y, raw op2(@b, SPV_EXTRACT, t.f32, c, 0u32), raw op2(@b, SPV_EXTRACT, t.f32, c, 1u32), n1];
+    uint32:v = raw op_value(@b, SPV_CONSTRUCT, t.vec4, parts[0i64...4i64]);
+    uint32[4]:rgb = [n1, n1, n1, n1];
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        uint32[5]:row = [t.vec4, raw op_const_f32(@b, rows[4i64 * i]), raw op_const_f32(@b, rows[(4i64 * i) + 1i64]), raw op_const_f32(@b, rows[(4i64 * i) + 2i64]), raw op_const_f32(@b, rows[(4i64 * i) + 3i64])];
+        rgb[i] = raw op2(@b, SPV_DOT, t.f32, v, raw op_const_composite(@b, row[0i64...5i64]));
+        i = i + 1i64;
+    }
+    drop effect2(@b, SPV_STORE, out, raw op_value(@b, SPV_CONSTRUCT, t.vec4, rgb[0i64...4i64]));
+    uint32[4]:interface = [first, second, where_in, out];
+    pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...4i64]));
+};
 pub func:fixture = List<uint32>(int64:i) never fails {
     pick (i) {
         (0i64) { pass (raw quad_vertex()); }, (1i64) { pass (raw colour_fragment()); }, (2i64) { pass (raw image_fragment()); }, (3i64) { pass (raw two_colour_fragment()); },
-        (5i64) { pass (raw pushed_fragment()); },
+        (5i64) { pass (raw pushed_fragment()); }, (6i64) { pass (raw prefix_sum_module(PrefixStage.Reduce)); }, (7i64) { pass (raw prefix_sum_module(PrefixStage.Scan)); },
+        (8i64) { pass (raw prefix_sum_module(PrefixStage.Apply)); },
         (*) { pass (raw sum_compute()); }
     }
 };

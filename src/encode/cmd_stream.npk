@@ -162,7 +162,7 @@ pub func:cmd_push_constants = NIL(CmdEncoder->:e, int64:offset, fixed uint8[]:by
 
 // Something that a shader reads or writes: a part of a buffer, or an image, with a sampler where the type wants one.
 #[derive(Copy)]
-pub struct:PushedDescriptor = { int64:binding; int64:type; int64:thing; int64:offset; int64:bytes; int64:sampler; };
+pub struct:PushedDescriptor = { int64:binding; int64:type; int64:thing; int64:offset; int64:bytes; int64:sampler; };       // `offset` of an image: 1 or 2 for one of its planes, else 0
 
 pub func:cmd_push_descriptors = NIL(CmdEncoder->:e, fixed PushedDescriptor[]:all) never fails {
     if (!(raw has_pipeline(e))) { pass NIL; }
@@ -271,6 +271,21 @@ pub func:cmd_copy_from_image = NIL(CmdEncoder->:e, int64:image, ImagePart:p, int
         int64:i = 0i64;
         while (i < 9i64) decreases (9i64 - i) { drop put(e, v[i]); i = i + 1i64; }
     }
+    pass NIL;
+};
+// The same for one of the two planes of an image of video, whose number, 1 or 2, is in the place of the level. All is in pixels of the plane.
+pub func:cmd_copy_to_plane = NIL(CmdEncoder->:e, int64:buffer_handle, int64:offset, int64:row, int64:image, ImagePart:p) never fails {
+    int64:at = e.words.count;
+    if (!(raw needs(e, (p.level == 1i64) || (p.level == 2i64)))) { pass NIL; }
+    drop cmd_copy_to_image(e, buffer_handle, offset, row, image, p);
+    if (e.words.count > at) { e.words[at] = (e.words[at] - OP_COPY_TO_IMAGE) + OP_COPY_TO_PLANE; }
+    pass NIL;
+};
+pub func:cmd_copy_from_plane = NIL(CmdEncoder->:e, int64:image, ImagePart:p, int64:buffer_handle, int64:offset, int64:row) never fails {
+    int64:at = e.words.count;
+    if (!(raw needs(e, (p.level == 1i64) || (p.level == 2i64)))) { pass NIL; }
+    drop cmd_copy_from_image(e, image, p, buffer_handle, offset, row);
+    if (e.words.count > at) { e.words[at] = (e.words[at] - OP_COPY_FROM_IMAGE) + OP_COPY_FROM_PLANE; }
     pass NIL;
 };
 // The same pixels of another image.

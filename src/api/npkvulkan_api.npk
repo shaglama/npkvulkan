@@ -1,0 +1,21 @@
+mod:npkvulkan_api;
+
+// All that a program imports to use this library. `failsafe` has to name the errors of the bridge, too, so they are here as well.
+pub use "../../../nitpick/lib/nbridge.npk".{EDriverSpawn, EDriverFault, EDriverDeadline, EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap};
+pub use "../bridge/driver_supervisor.npk".{DriverEnv, driver_env, env_add, env_add_number, env_of_this_program};
+pub use "../bridge/telemetry_fault.npk".*;
+pub use "../contracts/handles.npk".{VkBufferId, VkImageId, VkSamplerId, VkLayoutId, VkPipelineId, VkSwapchainId, GpuHandle, pack_handle, unpack_handle};
+pub use "../contracts/types_limits.npk".*;
+pub use "../contracts/wire_opcodes.npk".{RENDER_LOAD, RENDER_CLEAR, RENDER_ANYTHING, RENDER_FORGET, RENDER_SECOND, TYPE_UNIFORM, TYPE_STORAGE, TYPE_SAMPLED_IMAGE, TYPE_STORAGE_IMAGE, TYPE_IMAGE_AND_SAMPLER,
+                                          IN_VERTEX, IN_FRAGMENT, IN_COMPUTE, BLEND_NONE, BLEND_OVER, BLEND_TWO_COLORS, BLEND_ADD, BLEND_CLEAR, COMPARE_ALWAYS, COMPARE_LESS, COMPARE_GREATER_EQUAL, PIPE_STRIP,
+                                          PIPE_DEPTH_WRITE, PIPE_CULL_BACK, PIPE_ROBUST};
+pub use "../encode/cmd_stream.npk".*;
+pub use "../encode/descriptor_table.npk".{LayoutDesc, layout_desc, add_binding};
+pub use "../encode/pipeline_cache.npk".{GraphicsPipelineDesc, ComputePipelineDesc, VertexBuffer, VertexAttribute, quad_pipeline, PipelineFault, PipelineRecord, xxh64};
+pub use "../encode/ycbcr_sampler.npk".*;
+pub use "../spirv/compute_helpers.npk".*;
+pub use "../spirv/spirv_builder.npk".*;
+pub use "../spirv/spirv_validator.npk".{SpirvReport, SpirvValError, validate_spirv_module};
+pub use "../sync_graph/render_graph.npk".*;
+pub use "../wsi/dmabuf_export.npk".{FOURCC_ARGB8888, FOURCC_XRGB8888};
+pub use "./vulkan_ctx.npk".*;

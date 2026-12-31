@@ -12,6 +12,8 @@ use "../src/contracts/wire_opcodes.npk".*;
 use "../src/encode/cmd_stream.npk".*;
 use "../src/encode/descriptor_table.npk".*;
 use "../src/encode/pipeline_cache.npk".*;
+use "../src/encode/ycbcr_sampler.npk".*;
+use "../src/spirv/compute_helpers.npk".*;
 use "../src/sync_graph/render_graph.npk".*;
 use "../src/wsi/dmabuf_export.npk".*;
 use "../src/wsi/swapchain_wsi.npk".*;
@@ -394,6 +396,163 @@ async func:sums = NIL(VulkanContext->:c) {
     pass NIL;
 };
 
+// The same with the helpers for compute shaders, for any count of numbers; and how long the GPU needed.
+async func:prefix_pipeline = VkPipelineId(VulkanContext->:c, VkLayoutId:layout, PrefixStage:stage) {
+    ComputePipelineDesc:q = ComputePipelineDesc{ layout: raw layout_handle(layout), shader: raw prefix_sum_module(stage) };
+    pass (relay (await vk_create_compute_pipeline(c, @q)));
+};
+async func:helpers = NIL(VulkanContext->:c) {
+    LayoutDesc:s = raw layout_desc(8i64, IN_COMPUTE, false);
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) { discard(raw add_binding(@s, i, TYPE_STORAGE, IN_COMPUTE)); i = i + 1i64; }
+    VkLayoutId:layout = relay (await vk_create_layout(c, @s));
+    VkPipelineId:a = relay (await prefix_pipeline(c, layout, PrefixStage.Reduce));
+    VkPipelineId:b = relay (await prefix_pipeline(c, layout, PrefixStage.Scan));
+    VkPipelineId:d = relay (await prefix_pipeline(c, layout, PrefixStage.Apply));
+    drop vk_time_frames(c, true);
+    int64[8]:counts = [1i64, 255i64, 256i64, 257i64, 4096i64, 4097i64, 100000i64, 2000000i64];
+    int64:round = 0i64;
+    while (round < 8i64) decreases (8i64 - round) {
+        int64:n = counts[round];
+        PrefixSum:p = PrefixSum{ reduce: a, scan: b, apply: d, block: is (n > 100000i64) : 4096i64 : 256i64 };
+        VkBufferId:from = relay (await vk_create_buffer(c, 4i64 * n, BUFFER_STORAGE | BUFFER_COPY_TO, BufferHome.Device));
+        VkBufferId:scratch = relay (await vk_create_buffer(c, raw prefix_scratch_bytes(n, p.block), BUFFER_STORAGE, BufferHome.Device));
+        VkBufferId:to = relay (await vk_create_buffer(c, 4i64 * n, BUFFER_STORAGE, BufferHome.ReadBack));
+        buffer:data = buffer_new(4i64 * n);
+        i = 0i64;
+        while (i < n) decreases (n - i) { data[4i64 * i] = (i & 255i64) =>! uint8; data[(4i64 * i) + 2i64] = ((i >> 3i64) & 255i64) =>! uint8; i = i + 1i64; }
+        relay (await vk_upload_buffer(c, from, 0i64, data[0i64...data.len]));
+        relay (await vk_begin_work(c));
+        drop add_prefix_sum(@c.graph, @p, raw buffer_handle(from), raw buffer_handle(to), raw buffer_handle(scratch), n);
+        drop add_transfer_pass(@c.graph);
+        drop pass_uses_buffer(@c.graph, raw buffer_handle(to), STAGE_HOST, ACCESS_HOST_READ);
+        c.graph.passes[c.graph.passes.count - 1i64].keeps = true;
+        drop end_pass(@c.graph);
+        int64:value = relay (await vk_submit_work(c));
+        relay (await vk_wait_for(c, value));
+        GpuTime:t = relay (await vk_gpu_time(c));
+        if ((t.value != value) || (t.nanoseconds <= 0i64) || (t.nanoseconds > 20000000000i64)) { drop say(`the frame &{t.value} took &{t.nanoseconds} ns`); fail Wrong; }
+        buffer:got = buffer_new(4i64 * n);
+        relay (await vk_read_buffer(c, to, 0i64, got[0i64...got.len]));
+        int64:sum = 0i64;
+        i = 0i64;
+        while (i < n) decreases (n - i) {
+            sum = (sum + (i & 255i64) + (((i >> 3i64) & 255i64) << 16i64)) & 4294967295i64;
+            int64:v = (((got[(4i64 * i) + 3i64] => int64) << 24i64) | ((got[(4i64 * i) + 2i64] => int64) << 16i64)) | (((got[(4i64 * i) + 1i64] => int64) << 8i64) | (got[4i64 * i] => int64));
+            if (v != sum) { drop say(`of &{n} sum &{i} is &{v}, not &{sum}`); fail Wrong; }
+            i = i + 1i64;
+        }
+        discard(raw vk_destroy_buffer(c, from));
+        discard(raw vk_destroy_buffer(c, to));
+        discard(raw vk_destroy_buffer(c, scratch));
+        round = round + 1i64;
+    }
+    drop say("8 counts");
+    relay (await check_quiet(c));
+    pass NIL;
+};
+
+// --- Pictures of video. For both formats, all matrices and ranges, and two ways to lie for the colours: on the left as the sampler gives them, on the right as a shader makes them of the planes. The
+// pictures go to standard output, 128 by 64 pixels each.
+
+func:video_plane = buffer(YcbcrDesc:d, int64:plane) never fails {
+    int64:bytes = is (d.format == FORMAT_P010) : 2i64 : 1i64;
+    int64:times = is (d.format == FORMAT_P010) : 4i64 : 1i64;
+    int64:rows = 64i64 / plane;
+    buffer:b = buffer_new((64i64 * bytes) * rows);
+    int64:i = 0i64;
+    while (i < 64i64 * rows) decreases ((64i64 * rows) - i) {
+        int64:x = i % 64i64;
+        int64:y = i / 64i64;
+        int64:v = 0i64;
+        if (plane == 1i64) { v = is (d.full_range) : (x * 4i64 + y) % 256i64 : 16i64 + ((x * 7i64 + y * 3i64) % 220i64); }
+        else {
+            int64:k = (x >> 1i64) + (y * 5i64) + ((x & 1i64) * 40i64);
+            if (d.linear) { k = (x >> 1i64) * (4i64 + (3i64 * (x & 1i64))) + (y * 2i64); }         // slopes, so that what lies between the samples can be told
+            v = is (d.full_range) : (k * 9i64) % 256i64 : 16i64 + ((k * 9i64) % 225i64);
+            if (d.linear) { v = 16i64 + (k % 225i64); }
+        }
+        v = v * times;
+        if (bytes == 1i64) { b[i] = v =>! uint8; }
+        else { b[2i64 * i] = ((v << 6i64) & 255i64) =>! uint8; b[(2i64 * i) + 1i64] = ((v << 6i64) >> 8i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass b;
+};
+async func:video = NIL(VulkanContext->:c) {
+    int64:n = 0i64;
+    VkSwapchainId:w = relay (await vk_surface_offscreen(c, 128i64, 64i64));
+    buffer:got = buffer_new(32768i64);
+    int64:by_samplers = 0i64;
+    while (n < 28i64) decreases (28i64 - n) {
+        YcbcrDesc:d = YcbcrDesc{ format: is ((n & 1i64) == 0i64) : FORMAT_NV12 : FORMAT_P010, matrix: YcbcrMatrix.Bt709, full_range: (n & 2i64) != 0i64, between_x: false, between_y: false, linear: false };
+        int64:m = is (n < 12i64) : n / 4i64 : 1i64;
+        if (m == 0i64) { d.matrix = YcbcrMatrix.Bt601; }
+        if (m == 2i64) { d.matrix = YcbcrMatrix.Bt2020; }
+        if (n >= 12i64) { d.linear = true; d.full_range = false; d.between_x = ((n & 2i64) != 0i64); d.between_y = ((n & 4i64) != 0i64); if (n >= 20i64) { d.matrix = YcbcrMatrix.Bt601; } }
+        VkImageId:p = relay (await vk_create_image(c, ImageDesc{ format: d.format, second_format: 0i64, width: 64i64, height: 64i64, levels: 1i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO }));
+        int64:plane = 1i64;
+        while (plane <= 2i64) decreases (3i64 - plane) {
+            buffer:b = raw video_plane(d, plane);
+            relay (await vk_upload_plane(c, p, plane, b[0i64...b.len], b.len / (64i64 / plane)));
+            plane = plane + 1i64;
+        }
+        // Not every device knows all ways that the colours can lie: then both halves are the shader's
+        Result<VkSamplerId>:known = await vk_create_ycbcr_sampler(c, d);
+        bool:has = (!known.is_error);
+        if (known.is_error) { if (known.err != EVkUnsupported) { fail Wrong; } }
+        VkSamplerId:s = known ?| VkSamplerId{ slot: 0i32, gen: 0u32 };
+        if (has) { by_samplers = by_samplers + 1i64; }
+        LayoutDesc:a = raw layout_desc(8i64, IN_VERTEX, false);
+        discard(raw add_binding(@a, 0i64, TYPE_STORAGE, IN_VERTEX));
+        discard(raw add_binding(@a, 1i64, TYPE_IMAGE_AND_SAMPLER, IN_FRAGMENT));
+        a.always = is (has) : (raw sampler_handle(s)) : 0i64;
+        VkLayoutId:by_sampler = relay (await vk_create_layout(c, @a));
+        a.always = 0i64;
+        discard(raw add_binding(@a, 2i64, TYPE_IMAGE_AND_SAMPLER, IN_FRAGMENT));
+        VkLayoutId:by_shader = relay (await vk_create_layout(c, @a));
+        GraphicsPipelineDesc:g1 = raw quad_pipeline(raw layout_handle(by_sampler), raw quad_vertex(), raw fixture(5i64), FORMAT_B8G8R8A8_UNORM, BLEND_NONE);
+        VkPipelineId:left = relay (await vk_create_pipeline(c, @g1));
+        GraphicsPipelineDesc:g2 = raw quad_pipeline(raw layout_handle(by_shader), raw quad_vertex(), raw planes_fragment(raw ycbcr_rows(d), raw ycbcr_shift(d.between_x, 64i64), raw ycbcr_shift(d.between_y, 64i64)), FORMAT_B8G8R8A8_UNORM, BLEND_NONE);
+        VkPipelineId:right = relay (await vk_create_pipeline(c, @g2));
+        FrameTarget:t = relay (await begin_surely(c, w));
+        Quads:q = raw quads();
+        drop quad(@q, 0i64, 0i64, 64i64, 64i64, 0i64, WHITE, 0i64, 0i64);
+        drop quad(@q, 64i64, 0i64, 64i64, 64i64, 0i64, WHITE, 0i64, 0i64);
+        Staged:r = relay (await vk_stage(c, q.bytes[0i64...q.bytes.count], 64i64));
+        ColorTarget[1]:k = [raw clear_to(t.image, 0u32, 0u32, 0u32, 0u32)];
+        drop add_graphics_pass(@c.graph, 0i64, 0i64, 128i64, 64i64, k[0i64...1i64], NO_DEPTH, true);
+        drop pass_samples(@c.graph, raw image_handle(p), STAGE_FRAGMENT);
+        drop cmd_viewport(@c.graph.commands, 0i64, 0i64, 128i64, 64i64, 0i64, 0i64, 128i64, 64i64);
+        PushedDescriptor[3]:e = [PushedDescriptor{ binding: 0i64, type: TYPE_STORAGE, thing: r.buffer_handle, offset: r.offset, bytes: r.bytes, sampler: 0i64 },
+                                 PushedDescriptor{ binding: 1i64, type: TYPE_IMAGE_AND_SAMPLER, thing: raw image_handle(p), offset: 0i64, bytes: 0i64, sampler: raw sampler_handle(s) },
+                                 PushedDescriptor{ binding: 2i64, type: TYPE_IMAGE_AND_SAMPLER, thing: raw image_handle(p), offset: 2i64, bytes: 0i64, sampler: c.samplers[is (d.linear) : SAMPLER_LINEAR : SAMPLER_NEAREST] }];
+        if (has) {
+            drop cmd_bind_pipeline(@c.graph.commands, raw pipeline_handle(left));
+            drop push_size(c, 128i64, 64i64);
+            drop graph_push_descriptors(@c.graph, e[0i64...2i64]);
+            drop cmd_draw(@c.graph.commands, 4i64, 1i64, 0i64, 0i64);
+        }
+        e[1i64].offset = 1i64;
+        e[1i64].sampler = c.samplers[SAMPLER_NEAREST];
+        drop cmd_bind_pipeline(@c.graph.commands, raw pipeline_handle(right));
+        drop push_size(c, 128i64, 64i64);
+        drop graph_push_descriptors(@c.graph, e[0i64...3i64]);
+        drop cmd_draw(@c.graph.commands, 4i64, 1i64, 0i64, 1i64);
+        if (!has) { drop cmd_draw(@c.graph.commands, 4i64, 1i64, 0i64, 0i64); }
+        drop end_pass(@c.graph);
+        PresentOutcome:o = relay (await vk_submit_and_present(c, w, ALL_OF_IT[0i64...0i64]));
+        if (o != PresentOutcome.Presented) { fail Wrong; }
+        relay (await vk_readback_frame(c, w, got[0i64...got.len]));
+        discard(raw write_full(STDOUT, got[0i64...got.len]));
+        discard(raw vk_destroy_image(c, p));
+        n = n + 1i64;
+    }
+    drop say(`&{by_samplers} by samplers`);
+    relay (await check_quiet(c));
+    pass NIL;
+};
+
 // --- Things come and go. Nothing may pile up, and an old handle never means a new thing.
 
 async func:churn = NIL(VulkanContext->:c, int64:seed) {
@@ -717,6 +876,8 @@ async func:with_context = int64(cstring[]:argv, string:mode, int64:number, int64
         (103u8) { done = await golden(@c, number == 0i64); },
         (117u8) { done = await uploads(@c, number + 1i64, 400i64); },
         (115u8) { done = await sums(@c); },
+        (104u8) { done = await helpers(@c); },
+        (118u8) { done = await video(@c); },
         (101u8) { done = await cost(@c, number); },
         (99u8) { done = await churn(@c, number + 1i64); },
         (119u8) { done = await window(@c, number, 200i64, 100i64); },

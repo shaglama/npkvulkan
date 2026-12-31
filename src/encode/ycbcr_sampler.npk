@@ -1,0 +1,108 @@
+mod:ycbcr_sampler;
+
+// Pictures of video: brightness (Y) in one plane, and two colour differences (Cb and Cr) with half as many samples each way in the other. Where the device can, a sampler does the arithmetic and gives
+// colours; else a shader reads both planes and multiplies with the matrix that is here, as twelve numbers of 32 bits in floating point. They are made of whole numbers, each the nearest there is.
+use "../contracts/types_limits.npk".{FORMAT_NV12, FORMAT_P010, DeviceCaps};
+use "../contracts/wire_opcodes.npk".*;
+use "./cmd_stream.npk".*;
+
+#[derive(Copy)]
+pub enum:YcbcrMatrix = { Bt601; Bt709; Bt2020; };
+
+#[derive(Copy)]
+pub struct:YcbcrDesc = {
+    int64:format;               // FORMAT_NV12, or FORMAT_P010 with 10 bits
+    YcbcrMatrix:matrix;
+    bool:full_range;            // all numbers are used; else 16 to 235 for brightness and 16 to 240 for the others, times 4 with 10 bits
+    bool:between_x; bool:between_y;     // a sample of colour lies between two pixels, or on the first one of them
+    bool:linear;                // colours between the samples are mixed
+};
+// How most video is: HD, with colour on the left pixel and between two rows.
+pub func:usual_ycbcr = YcbcrDesc(int64:format) pure never fails { pass YcbcrDesc{ format: format, matrix: YcbcrMatrix.Bt709, full_range: false, between_x: false, between_y: true, linear: true }; };
+
+pub func:is_planar = bool(int64:format) pure never fails { pass ((format == FORMAT_NV12) || (format == FORMAT_P010)); };
+
+func:number_of = int64(YcbcrMatrix:m) pure never fails { pick (m) { (YcbcrMatrix.Bt601) { pass YCBCR_601; }, (YcbcrMatrix.Bt709) { pass YCBCR_709; }, (YcbcrMatrix.Bt2020) { pass YCBCR_2020; } } };
+func:one = int64(bool:b) pure never fails { pass (is (b) : 1i64 : 0i64); };
+
+// A number for each kind of these samplers: it is a part of the layout of a pipeline, so that there has to be a pipeline for each kind, too. 1 to 192.
+pub func:ycbcr_key = int64(YcbcrDesc:d) pure never fails {
+    pass (1i64 + (raw one(d.format == FORMAT_P010)) + (2i64 * (raw one(d.full_range))) + (4i64 * (raw one(d.between_x))) + (8i64 * (raw one(d.between_y))) + (16i64 * (raw one(d.linear)))
+          + (32i64 * ((raw number_of(d.matrix)) - 2i64)));
+};
+
+pub func:encode_ycbcr = NIL(CmdEncoder->:e, int64:sampler, YcbcrDesc:d) never fails {
+    if (raw begin_cmd(e, OP_CREATE_YCBCR, 7i64)) {
+        int64[7]:v = [sampler, d.format, raw number_of(d.matrix), raw one(d.full_range), raw one(d.between_x), raw one(d.between_y), raw one(d.linear)];
+        int64:i = 0i64;
+        while (i < 7i64) decreases (7i64 - i) { drop put(e, v[i]); i = i + 1i64; }
+    }
+    pass NIL;
+};
+
+// --- The matrix
+
+// p / q as a number of 32 bits in floating point, rounded to the nearest, and to the even one of two. For quotients below 2^20 and q below 2^62.
+pub func:bits_of_ratio = uint32(int64:p, int64:q) never fails {
+    if ((p == 0i64) || (q == 0i64)) { pass 0u32; }
+    bool:minus = ((p < 0i64) != (q < 0i64));
+    int64:n = is (p < 0i64) : 0i64 - p : p;
+    int64:d = is (q < 0i64) : 0i64 - q : q;
+    // The quotient with 42 bits behind the point, one at a time
+    int64:m = n / d;
+    int64:rest = n % d;
+    int64:i = 42i64;
+    while (i > 0i64) decreases i {
+        rest = rest << 1i64;
+        m = m << 1i64;
+        if (rest >= d) { rest = rest - d; m = m + 1i64; }
+        i = i - 1i64;
+    }
+    if (m < 16777216i64) { pass 0u32; }                         // too small to matter here
+    int64:above = 0i64;
+    while (((m >> above) >= 16777216i64) && (above < 62i64)) decreases (62i64 - above) { above = above + 1i64; }
+    int64:kept = m >> above;
+    int64:lost = m - (kept << above);
+    int64:half = is (above > 0i64) : 1i64 << (above - 1i64) : 0i64;
+    if ((above > 0i64) && ((lost > half) || ((lost == half) && ((rest != 0i64) || ((kept & 1i64) == 1i64))))) { kept = kept + 1i64; }
+    int64:exponent = (127i64 + 23i64 + above) - 42i64;
+    if (kept >= 16777216i64) { kept = kept >> 1i64; exponent = exponent + 1i64; }
+    pass (((is (minus) : 2147483648i64 : 0i64) | (exponent << 23i64) | (kept & 8388607i64)) =>! uint32);
+};
+
+// Red, green and blue as rows of four: how much of Y, Cb and Cr, and what is added. For what a shader reads from the planes, as numbers from 0 to 1 of 8 or of 16 bits.
+pub func:ycbcr_rows = uint32[12](YcbcrDesc:d) never fails {
+    // Parts of red and blue in brightness, times 10,000 (ITU-R BT.601, BT.709 and BT.2020)
+    int64:kr = 2126i64;
+    int64:kb = 722i64;
+    pick (d.matrix) { (YcbcrMatrix.Bt601) { kr = 2990i64; kb = 1140i64; }, (YcbcrMatrix.Bt709) { }, (YcbcrMatrix.Bt2020) { kr = 2627i64; kb = 593i64; } }
+    int64:kg = (10000i64 - kr) - kb;
+    bool:deep = (d.format == FORMAT_P010);
+    // A code of 10 bits lies in the upper ones of 16
+    int64:codes = is (deep) : 65535i64 : 255i64;                // of what is read as 1, over
+    int64:shift = is (deep) : 64i64 : 1i64;
+    int64:times = is (deep) : 4i64 : 1i64;
+    int64:all = is (deep) : 1023i64 : 255i64;
+    int64:y_zero = is (d.full_range) : 0i64 : 16i64 * times;
+    int64:y_span = is (d.full_range) : all : 219i64 * times;
+    int64:c_zero = 128i64 * times;
+    int64:c_span = is (d.full_range) : all : 224i64 * times;
+    // How much of Cb and Cr is in each colour, over 10,000 kg
+    int64:over = 10000i64 * kg;
+    int64[3]:of_cb = [0i64, -2i64 * ((10000i64 - kb) * kb), 2i64 * ((10000i64 - kb) * kg)];
+    int64[3]:of_cr = [2i64 * ((10000i64 - kr) * kg), -2i64 * ((10000i64 - kr) * kr), 0i64];
+    uint32[12]:rows = [];
+    int64:i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        rows[4i64 * i] = raw bits_of_ratio(codes, shift * y_span);
+        rows[(4i64 * i) + 1i64] = raw bits_of_ratio(of_cb[i] * codes, over * (shift * c_span));
+        rows[(4i64 * i) + 2i64] = raw bits_of_ratio(of_cr[i] * codes, over * (shift * c_span));
+        rows[(4i64 * i) + 3i64] = raw bits_of_ratio(0i64 - ((((of_cb[i] + of_cr[i]) * c_zero) * y_span) + ((y_zero * over) * c_span)), (over * c_span) * y_span);
+        i = i + 1i64;
+    }
+    pass rows;
+};
+
+// What a shader adds to the place where it reads the second plane, from 0 to 1 across the picture: a plane with half as many samples lies between the pixels by itself. `size` is the picture's width for x, and
+// its height for y.
+pub func:ycbcr_shift = uint32(bool:between, int64:size) never fails { pass (is (between || (size < 1i64)) : 0u32 : (raw bits_of_ratio(1i64, 2i64 * size))); };

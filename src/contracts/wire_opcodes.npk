@@ -38,6 +38,8 @@ pub fixed int64:OP_UPLOAD_HOST = 272i64;                // image, x, y, width, h
 pub fixed int64:OP_COUNTERS = 273i64;                   // reply: errors and warnings of the validation layer, pipelines made, descriptor sets made, nanoseconds of the last batch, pieces of memory,
                                                         // things that are alive
 pub fixed int64:OP_READ_MEMORY = 274i64;                // buffer, offset, bytes, place in the region for pictures: from a buffer that is mapped, and that the GPU is done with
+pub fixed int64:OP_CREATE_YCBCR = 276i64;               // handle of a sampler, format, which matrix (YCBCR_*), whether all numbers are used, whether chroma lies between pixels in x, and in y, whether it is
+                                                        // linear: a sampler that gives the colours of such images
 
 // --- Frames
 
@@ -49,7 +51,7 @@ pub fixed int64:OP_END_RENDERING = 515i64;
 pub fixed int64:OP_VIEWPORT = 516i64;                   // x, y, width and height of the viewport and of what may be drawn to
 pub fixed int64:OP_BIND_PIPELINE = 517i64;              // pipeline
 pub fixed int64:OP_PUSH_CONSTANTS = 518i64;             // offset, bytes; these, in whole words
-pub fixed int64:OP_PUSH_DESCRIPTORS = 519i64;           // how many; for each binding and type, buffer or image, offset, bytes, sampler
+pub fixed int64:OP_PUSH_DESCRIPTORS = 519i64;           // how many; for each binding and type, buffer or image, offset, bytes, sampler; `offset` is 1 or 2 for a plane of an image that has them
 pub fixed int64:OP_BIND_FRAME = 520i64;                 // where the numbers of this frame begin
 pub fixed int64:OP_BIND_VERTICES = 521i64;              // binding, buffer, offset
 pub fixed int64:OP_BIND_INDEX = 522i64;                 // buffer, offset, bytes of an index
@@ -65,6 +67,8 @@ pub fixed int64:OP_STAGE = 531i64;                      // place in the region f
 pub fixed int64:OP_TIMESTAMP = 532i64;                  // number of the time
 pub fixed int64:OP_READ_TIMES = 533i64;                 // how many, reply: the last frame with times that is over, or 0, and these times in ticks
 pub fixed int64:OP_MEMORY_BARRIER = 534i64;             // stages and accesses before, and after, for all of the memory: for images that were made in the place of others
+pub fixed int64:OP_COPY_TO_PLANE = 535i64;              // buffer, offset, pixels from one row to the next, image, plane, x, y, width, height: in pixels of the plane
+pub fixed int64:OP_COPY_FROM_PLANE = 536i64;            // image, plane, x, y, width, height, buffer, offset, pixels from one row to the next
 
 // --- Windows, and images that others show
 
@@ -94,6 +98,10 @@ pub fixed int64:TYPE_STORAGE = 2i64;
 pub fixed int64:TYPE_SAMPLED_IMAGE = 3i64;
 pub fixed int64:TYPE_STORAGE_IMAGE = 4i64;
 pub fixed int64:TYPE_IMAGE_AND_SAMPLER = 5i64;
+
+pub fixed int64:YCBCR_709 = 2i64;                       // matrices, by Vulkan's numbers
+pub fixed int64:YCBCR_601 = 3i64;
+pub fixed int64:YCBCR_2020 = 4i64;
 
 pub fixed int64:IN_VERTEX = 1i64;                       // stages of shaders
 pub fixed int64:IN_FRAGMENT = 16i64;

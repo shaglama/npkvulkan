@@ -74,6 +74,7 @@ pub fixed uint32:SPV_I_SUB = 130u32;
 pub fixed uint32:SPV_F_SUB = 131u32;
 pub fixed uint32:SPV_I_MUL = 132u32;
 pub fixed uint32:SPV_F_MUL = 133u32;
+pub fixed uint32:SPV_U_DIV = 134u32;
 pub fixed uint32:SPV_F_DIV = 136u32;
 pub fixed uint32:SPV_VECTOR_TIMES_SCALAR = 142u32;
 pub fixed uint32:SPV_DOT = 148u32;
