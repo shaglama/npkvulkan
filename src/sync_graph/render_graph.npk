@@ -13,11 +13,13 @@ use "./hazard_tracker.npk".*;
 #[derive(Copy)]
 pub enum:PassKind = { Graphics; Compute; Transfer; };
 
+pub fixed int64:EVERY_LEVEL = -1i64;
+
 #[derive(Copy)]
 pub struct:GraphUse = {
     int64:thing;
     bool:is_image;
-    int64:level;
+    int64:level;                // of an image, or EVERY_LEVEL
     int64:stages; int64:access;
     int64:layout;               // LAYOUT_UNDEFINED for buffers
     bool:forget;                // nothing of what is in the image is needed
@@ -119,25 +121,31 @@ func:begin_pass = NIL(RenderGraph->:g, PassKind:kind, int64:rendering) never fai
     pass NIL;
 };
 
-// Something that the open pass uses. More than one way at the same time becomes a single one, as long as the layout is the same.
+// Something that the open pass uses. More than one way at the same time becomes a single one, as long as the layout is the same. A use of every level takes in those of single ones.
 pub func:pass_uses = NIL(RenderGraph->:g, GraphUse:u) never fails {
     if (!g.open) { drop refuse(g, GraphFault.OutsidePass); pass NIL; }
     if ((u.thing == 0i64) || ((u.thing < 0i64) && ((raw transient_at(g, u.thing)) < 0i64))) { drop refuse(g, GraphFault.BadThing); pass NIL; }
     int64:p = g.passes.count - 1i64;
     int64:i = g.passes[p].first_use;
+    GraphUse:all = u;
     while (i < g.uses.count) decreases (g.uses.count - i) {
         GraphUse:o = g.uses[i];
-        if ((o.thing == u.thing) && (o.level == u.level)) {
-            if (o.layout != u.layout) { drop refuse(g, GraphFault.TwoLayouts); pass NIL; }
-            o.stages = o.stages | u.stages;
-            o.access = o.access | u.access;
-            o.forget = (o.forget && u.forget);
-            g.uses[i] = o;
+        if ((o.thing != u.thing) || ((o.level != u.level) && (o.level != EVERY_LEVEL) && (u.level != EVERY_LEVEL))) { i = i + 1i64; continue; }
+        if (o.layout != u.layout) { drop refuse(g, GraphFault.TwoLayouts); pass NIL; }
+        all.stages = all.stages | o.stages;
+        all.access = all.access | o.access;
+        all.forget = (all.forget && o.forget);
+        if ((o.level == u.level) || (o.level == EVERY_LEVEL)) {
+            all.level = o.level;
+            g.uses[i] = all;
             pass NIL;
         }
-        i = i + 1i64;
+        // One of the levels that this use is for: it goes, and the last one of the pass takes its place
+        g.uses[i] = g.uses[g.uses.count - 1i64];
+        discard(raw list_pop(@g.uses));
+        g.passes[p].uses = g.passes[p].uses - 1i64;
     }
-    drop list_push(@g.uses, u);
+    drop list_push(@g.uses, all);
     int64:t = raw transient_at(g, u.thing);
     if (t >= 0i64) { g.transients[t].used = true; }
     g.passes[p].uses = g.passes[p].uses + 1i64;
@@ -146,9 +154,9 @@ pub func:pass_uses = NIL(RenderGraph->:g, GraphUse:u) never fails {
     pass NIL;
 };
 
-// The usual ways to use something
+// The usual ways to use something. What samples an image may look at every level of it
 pub func:pass_samples = NIL(RenderGraph->:g, int64:image, int64:stages) never fails {
-    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: 0i64, stages: stages, access: ACCESS_SAMPLED_READ, layout: LAYOUT_READ_ONLY, forget: false });
+    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: EVERY_LEVEL, stages: stages, access: ACCESS_SAMPLED_READ, layout: LAYOUT_READ_ONLY, forget: false });
     pass NIL;
 };
 pub func:pass_copies_from = NIL(RenderGraph->:g, int64:image, int64:level) never fails {
@@ -204,10 +212,10 @@ pub func:end_pass = NIL(RenderGraph->:g) never fails {
     pass NIL;
 };
 
-// How an image has to be left when the frame is over, for whoever has it next.
+// How an image has to be left when the frame is over, all of its levels, for whoever has it next.
 pub func:leave_image = NIL(RenderGraph->:g, int64:image, int64:stages, int64:access, int64:layout) never fails {
     drop begin_pass(g, PassKind.Transfer, -1i64);
-    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: 0i64, stages: stages, access: access, layout: layout, forget: false });
+    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: EVERY_LEVEL, stages: stages, access: access, layout: layout, forget: false });
     if (g.open) { g.passes[g.passes.count - 1i64].keeps = true; }
     drop end_pass(g);
     pass NIL;
@@ -442,6 +450,12 @@ func:begin_transients = NIL(RenderGraph->:g, int64:pass_number, TransientPool->:
     pass NIL;
 };
 
+// Whether the second one says of the next level what the first says of its own.
+func:goes_on = bool(ImageBarrier:a, ImageBarrier:b) pure never fails {
+    pass ((a.image == b.image) && (a.level + a.levels == b.level) && (a.before_stages == b.before_stages) && (a.before_access == b.before_access) && (a.after_stages == b.after_stages)
+          && (a.after_access == b.after_access) && (a.before_layout == b.before_layout) && (a.after_layout == b.after_layout));
+};
+
 // Writes the passes that are needed to `out`, with the barriers that `states` says they need. The images of the frame have to have their handles, which are those of `pool`, and all has to be tracked.
 pub func:encode_render_graph = bool(RenderGraph->:g, TransientPool->:pool, ResourceStateTable->:states, CmdEncoder->:out) never fails {
     int64:i = 0i64;
@@ -458,13 +472,19 @@ pub func:encode_render_graph = bool(RenderGraph->:g, TransientPool->:pool, Resou
             i = i + 1i64;
             int64:thing = raw handle_of(g, u.thing);
             GpuHandle:h = raw unpack_handle(thing);
-            if ((raw state_place(states, h.slot, h.gen, u.level)) < 0i64) { drop refuse(g, GraphFault.BadThing); pass false; }
-            Sync2Barrier:b = raw use_resource(states, h.slot, h.gen, u.level, u.stages, u.access, u.layout, u.forget);
-            if (b.needed) {
+            int64:level = is (u.level == EVERY_LEVEL) : 0i64 : u.level;
+            int64:beyond = is (u.level == EVERY_LEVEL) : (raw tracked_levels(states, h.slot, h.gen)) : (level + 1i64);
+            if ((beyond <= level) || ((raw state_place(states, h.slot, h.gen, level)) < 0i64)) { drop refuse(g, GraphFault.BadThing); pass false; }
+            while (level < beyond) decreases (beyond - level) {
+                Sync2Barrier:b = raw use_resource(states, h.slot, h.gen, level, u.stages, u.access, u.layout, u.forget);
+                level = level + 1i64;
+                if (!b.needed) { continue; }
                 if (u.is_image) {
+                    ImageBarrier:m = ImageBarrier{ image: thing, before_stages: b.before_stages, before_access: b.before_access, after_stages: b.after_stages, after_access: b.after_access,
+                                                   before_layout: b.before_layout, after_layout: b.after_layout, level: level - 1i64, levels: 1i64 };
+                    if (w.image_count > 0i64) { if (raw goes_on(w.images[w.image_count - 1i64], m)) { w.images[w.image_count - 1i64].levels = w.images[w.image_count - 1i64].levels + 1i64; continue; } }
                     if (w.image_count >= 64i64) { drop flush(out, @w); }
-                    w.images[w.image_count] = ImageBarrier{ image: thing, before_stages: b.before_stages, before_access: b.before_access, after_stages: b.after_stages, after_access: b.after_access,
-                                                            before_layout: b.before_layout, after_layout: b.after_layout, level: u.level, levels: 1i64 };
+                    w.images[w.image_count] = m;
                     w.image_count = w.image_count + 1i64;
                 }
                 else {

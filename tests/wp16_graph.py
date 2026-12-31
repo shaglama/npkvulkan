@@ -20,6 +20,7 @@ L = {k[7:]: v for k, v in W.items() if k.startswith("LAYOUT_")}
 DEPTH_STAGES = S["EARLY_DEPTH"] | S["LATE_DEPTH"]
 outside = lambda slot: 5 << 32 | slot
 IMAGES, BUFFERS = [outside(i) for i in range(4)], [outside(i) for i in range(10, 13)]
+LEVELS = 3                               # of each image from outside
 # Kinds of images of a frame: format, width, height, usage, and what they need
 KINDS = [(44, 64, 64, 23, 16384, 64), (44, 32, 32, 23, 5000, 256), (126, 64, 64, 32, 16384, 4096), (44, 128, 64, 23, 40000, 1024), (9, 64, 64, 23, 4096, 1)]
 words = lambda data: struct.unpack(f"<{len(data) // 8}q", data)
@@ -57,14 +58,14 @@ class Frame:
         self.step(5, *use)
         self.touched.add(use[0])
         for i, u in enumerate(self.passes[-1]):
-            if u[0] == use[0] and u[2] == use[2]:
+            if u[0] == use[0] and (u[2] == use[2] or -1 in (u[2], use[2])):
                 assert u[5] == use[5]
-                self.passes[-1][i] = (*u[:3], u[3] | use[3], u[4] | use[4], u[5], u[6] and use[6])
-                return
-        self.passes[-1].append(use)
+                use = (*u[:2], min(u[2], use[2]), u[3] | use[3], u[4] | use[4], u[5], u[6] and use[6])
+                self.passes[-1][i] = None
+        self.passes[-1] = [u for u in self.passes[-1] if u] + [use]
 
-    def sample(self, thing: int, stages: int = S["FRAGMENT"]) -> None:
-        self.use(thing, 1, 0, stages, A["SAMPLED_READ"], L["READ_ONLY"], 0)
+    def sample(self, thing: int, stages: int = S["FRAGMENT"], level: int = -1) -> None:
+        self.use(thing, 1, level, stages, A["SAMPLED_READ"], L["READ_ONLY"], 0)
 
     def end(self) -> None:
         self.step(8, len(self.passes) - 1)
@@ -130,7 +131,7 @@ def random_frame(rng: random.Random, sloppy: bool) -> Frame:
             f.begin(4)
             stages = []
             t = rng.choice(colors)
-            level = rng.randrange(2) if t > 0 else 0
+            level = rng.randrange(LEVELS) if t > 0 else 0
             f.use(t, 1, level, S["COPY"], A["COPY_WRITE"], L["COPY_TO"], int(t < 0 and t not in written or rng.random() < 0.2))
             used.add(t)
             written.add(t)
@@ -140,9 +141,8 @@ def random_frame(rng: random.Random, sloppy: bool) -> Frame:
             f.use(rng.choice(BUFFERS), 0, 0, S["COPY"], A["COPY_READ"], 0, 0)
         for t in rng.sample(readable, min(len(readable), rng.randrange(4))):
             if t not in used and stages:
-                f.sample(t, rng.choice(stages))
-                if rng.random() < 0.3:
-                    f.sample(t, rng.choice(stages))
+                for _ in range(rng.choice([1, 1, 1, 2, 3])):
+                    f.sample(t, rng.choice(stages), rng.choice([-1, -1, 0, 1]) if t > 0 else rng.choice([-1, 0]))
         if stages and rng.random() < 0.3:
             f.use(rng.choice(BUFFERS), 0, 0, stages[0], A["STORAGE_READ"], 0, 0)
         f.end()
@@ -164,6 +164,7 @@ class Machine:
         self.owner = dict.fromkeys(self.cells)
         self.others = {}
         self.layout = {}
+        self.merged = 0
 
     def parts(self, handle: int, level: int) -> list[Memory]:
         if handle in self.images:
@@ -181,6 +182,10 @@ class Machine:
 
     def use(self, u: tuple, handle: int) -> None:
         thing, is_image, level, stages, access, layout, forget = u
+        if level == -1:
+            for level in range(LEVELS if thing > 0 else 1):
+                self.use((*u[:2], level, *u[3:]), handle)
+            return
         if is_image:
             assert self.layout.get((handle, level), 0) == layout, (u, self.layout.get((handle, level)))
         for m in self.parts(handle, level):
@@ -194,12 +199,17 @@ class Machine:
                 m.barrier(f, False)
         else:
             assert f[0] + f[1] > 0
+            once = [(f[2 + 9 * i], level) for i in range(f[0]) for level in range(f[9 + 9 * i], f[9 + 9 * i] + f[10 + 9 * i])]
+            assert len(set(once)) == len(once), "two at the same time for the same level"
             for i in range(f[0]):
                 handle, *b, old, new, level, levels = f[2 + 9 * i:][:9]
-                assert levels == 1 and old in (0, self.layout.get((handle, level), 0)), "the layout before is another one"
-                for m in self.parts(handle, level):
-                    m.barrier(tuple(b), old == 0 or old != new)
-                self.layout[handle, level] = new
+                assert 1 <= levels <= (1 if handle in self.images else LEVELS)
+                self.merged += levels - 1
+                for level in range(level, level + levels):
+                    assert old in (0, self.layout.get((handle, level), 0)), "the layout before is another one"
+                    for m in self.parts(handle, level):
+                        m.barrier(tuple(b), old == 0 or old != new)
+                    self.layout[handle, level] = new
             for i in range(f[1]):
                 handle, *b = f[2 + 9 * f[0] + 5 * i:][:5]
                 for m in self.parts(handle, 0):
@@ -226,8 +236,8 @@ def answers(data: bytes, frames: list[Frame]) -> list[dict]:
     return out
 
 
-def run(frames: list[Frame], both: bool = False) -> tuple[int, int, int]:
-    begin = [v for h in IMAGES for v in (10, 2, h, 2)] + [v for h in BUFFERS for v in (10, 2, h, 1)]
+def run(frames: list[Frame], both: bool = False) -> tuple[int, int, int, int]:
+    begin = [v for h in IMAGES for v in (10, 2, h, LEVELS)] + [v for h in BUFFERS for v in (10, 2, h, 1)]
     steps = begin + [v for f in frames for v in f.steps]
     [(*_, data)] = program.batch([], [(0, struct.pack(f"<{len(steps)}q", *steps))], both=both)
     said = answers(data, frames)
@@ -265,11 +275,11 @@ def run(frames: list[Frame], both: bool = False) -> tuple[int, int, int]:
                 assert [(fields[8 + 4 * i], S["COLOR"]) for i in range(fields[4])] + [(fields[5], DEPTH_STAGES)] * (fields[5] != 0) == want[:fields[4] + (fields[5] != 0)], (fields, want)
         assert seen == sorted(alive), (seen, alive)
         for t, stages, access, layout in f.left:
-            machine.use((t, 1, 0, stages, access, layout, 0), t)
-    return passes, culled, shared
+            machine.use((t, 1, -1, stages, access, layout, 0), t)
+    return passes, culled, shared, machine.merged
 
 
-def many(seed: int) -> tuple[int, int, int]:
+def many(seed: int) -> tuple[int, int, int, int]:
     rng = random.Random(seed)
     return run([random_frame(rng, sloppy=seed % 4 == 0) for _ in range(rng.randrange(1, 7))], both=seed % 8 == 0)
 
@@ -305,7 +315,7 @@ def interface() -> Frame:
 
 frames = [interface() for _ in range(4)]
 assert run(frames, both=True)[1] == 4
-[(made, *_, data)] = program.batch([], [(0, b"".join(struct.pack("<4q", 10, 2, h, 2) for h in IMAGES + BUFFERS) + struct.pack(f"<{sum(len(f.steps) for f in frames)}q", *(v for f in frames for v in f.steps)))])
+[(made, *_, data)] = program.batch([], [(0, b"".join(struct.pack("<4q", 10, 2, h, LEVELS) for h in IMAGES + BUFFERS) + struct.pack(f"<{sum(len(f.steps) for f in frames)}q", *(v for f in frames for v in f.steps)))])
 said = answers(data, frames)
 assert [a["made"] for a in said] == [5] * 4 and said[0]["most"] == 40960 + 16384 < sum(KINDS[k][4] for k in frames[0].images[:5]), said[0]["most"]
 kinds = [[op for op, _ in a["commands"]] for a in said]
@@ -314,8 +324,8 @@ assert kinds[1] == kinds[2] == kinds[3] and said[2]["commands"] == said[3]["comm
 assert kinds[3].count("BARRIERS") == 7 and kinds[3].count("MEMORY_BARRIER") == 4, (kinds[3].count("BARRIERS"), kinds[3].count("MEMORY_BARRIER"))
 
 results = spread(many, list(range(1200)))
-passes, culled, shared = (sum(r[i] for r in results) for i in range(3))
-assert culled > 300 and shared > 1 << 20
+passes, culled, shared, merged = (sum(r[i] for r in results) for i in range(4))
+assert culled > 300 and shared > 1 << 20 and merged > 300, merged
 
 # --- What makes no sense
 draw = lambda *more: [2, 5, 1, 0, 0, IMAGES[0], 1, *more]
@@ -353,5 +363,5 @@ assert commands["COPY_IMAGE"] == (image[0], 0, 0, image[1], 0, 0, 8, 8) and comm
 rest = words(data)[6 + 4 * 3 + words(data)[17]:]
 assert rest[0] == 0 and rest[-1] == 2, rest
 
-print(f"WP-16 PASS: {passes} passes of 1200 programs run by Vulkan's rules, {culled} that nobody sees are left out, and images of a frame share {shared >> 20} MiB; an interface's frame makes its images once, and 12 "
+print(f"WP-16 PASS: {passes} passes of 1200 programs run by Vulkan's rules, {culled} that nobody sees are left out, images of a frame share {shared >> 20} MiB, and {merged} barriers are for several levels at once; an interface's frame makes its images once, and 12 "
       "kinds of graphs that make no sense are refused")

@@ -157,14 +157,26 @@ func:pattern = buffer(int64:seed) never fails {
 };
 async func:make_scene = Scene(VulkanContext->:c) {
     Brushes:b = relay (await make_brushes(c));
-    VkImageId:m = relay (await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 64i64, height: 64i64, levels: 1i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO | IMAGE_COPY_FROM }));
+    VkImageId:m = relay (await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 64i64, height: 64i64, levels: 3i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO | IMAGE_COPY_FROM }));
     buffer:p = raw pattern(0i64);
     relay (await vk_upload_image_region(c, m, 0i64, 0i64, 0i64, 64i64, 64i64, p[0i64...16384i64], 256i64));
+    // The smaller ones are different, to see which one is taken: x, y and 80 in the second, and all 255 in the third
+    buffer:q = buffer_new(5120i64);
+    int64:i = 0i64;
+    while (i < 1280i64) decreases (1280i64 - i) {
+        q[4i64 * i] = is (i < 1024i64) : ((i & 31i64) =>! uint8) : 255u8;
+        q[(4i64 * i) + 1i64] = is (i < 1024i64) : ((i >> 5i64) =>! uint8) : 255u8;
+        q[(4i64 * i) + 2i64] = is (i < 1024i64) : 80u8 : 255u8;
+        q[(4i64 * i) + 3i64] = 255u8;
+        i = i + 1i64;
+    }
+    relay (await vk_upload_image_region(c, m, 1i64, 0i64, 0i64, 32i64, 32i64, q[0i64...4096i64], 128i64));
+    relay (await vk_upload_image_region(c, m, 2i64, 0i64, 0i64, 16i64, 16i64, q[4096i64...5120i64], 64i64));
     int64:place = relay vk_image_place(c, m);
     pass Scene{ picture: m, place: place, b: move(b) };
 };
 
-// 300 opaque quads from front to back, 40 that let half of what is behind through, a picture at four sizes, gradients that are blended in linear light, and a layer that is drawn by itself and put on top.
+// 300 opaque quads from front to back, 40 that let half of what is behind through, a picture at four sizes, the smallest from its second level, gradients that are blended in linear light, and a layer that is drawn by itself and put on top.
 async func:draw_scene = NIL(VulkanContext->:c, Scene->:s, FrameTarget:t, int64:moved) {
     Quads:q = raw quads();
     int64:i = 0i64;

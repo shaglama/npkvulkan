@@ -49,7 +49,7 @@ def scene() -> np.ndarray:
         p[at] = np.round((np.array([(i & 1) / 2, (i >> 1 & 1) / 2, (i >> 2 & 1) / 2, 0.5]) + p[at] / 2) * 255) / 255
     t = np.arange(64)
     texture = np.stack([((t[None] >> 3 ^ t[:, None] >> 3) & 1) * 200, np.broadcast_to(4 * t[:, None], (64, 64)), np.broadcast_to(4 * t[None], (64, 64)), np.full((64, 64), 255)], -1) / 255
-    for x, y, w, h, linear in (100, 500, 64, 64, 0), (200, 500, 192, 192, 0), (420, 500, 256, 192, 1), (700, 500, 32, 32, 0):
+    for x, y, w, h, linear in (100, 500, 64, 64, 0), (200, 500, 192, 192, 0), (420, 500, 256, 192, 1):
         at = part(x, y, w, h)
         u, v = (xs[at] - x) / w * 64, (ys[at] - y) / h * 64
         if linear:
@@ -60,6 +60,7 @@ def scene() -> np.ndarray:
             p[at] = (c(a, b) * (1 - fu) + c(a + 1, b) * fu) * (1 - fv) + (c(a, b + 1) * (1 - fu) + c(a + 1, b + 1) * fu) * fv
         else:
             p[at] = texture[v.astype(int), u.astype(int)]
+    p[part(700, 500, 32, 32)] = np.stack([np.full((32, 32), 80), *np.mgrid[0:32, 0:32], np.full((32, 32), 255)], -1) / 255              # at half its size: the picture's second level
     p = np.round(p * 255) / 255
     for i in range(3):
         at = part(800, 480 + 50 * i, 256, 40)

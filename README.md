@@ -101,6 +101,7 @@ What to know before relying on it:
 - **Pipelines are made between frames**, never in one: each can take long. `vk_warm_pipelines` makes a few of a list at a time.
 - **Shaders find things in fixed places**: set 0 has the numbers of a frame (binding 0) and three tables, set 1 the table of images (binding 0) and four samplers (binding 1), set 2 what is pushed. Records are laid
   out by the scalar rules, and `main` is where they begin. [npkshader](https://github.com/shaglama/npkshader) compiles such shaders.
+- **An image with smaller levels** gets each of them with `vk_upload_image_region`. `pass_samples` and `leave_image` mean all of them, and `pass_uses` takes the number of one or `EVERY_LEVEL`.
 - **Numbers of floating point are given by their bits**: the library itself has none.
 - **An image of a pool** that others show goes through `vk_begin_frame`, `vk_submit_and_present`, your `wl_surface.commit` or page flip, `vk_pool_submitted`, and, when the other side is done, `vk_pool_released`.
   `vk_pool_image` gives its file and layout, from which its buffer is made once.

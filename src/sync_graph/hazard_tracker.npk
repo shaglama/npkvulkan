@@ -126,6 +126,11 @@ pub func:state_place = int64(ResourceStateTable->:t, int32:slot, uint32:gen, int
     pass (t.first[i] => int64) + level;
 };
 
+// How many states something has, or 0 when it isn't tracked.
+pub func:tracked_levels = int64(ResourceStateTable->:t, int32:slot, uint32:gen) never fails {
+    pass is ((raw state_place(t, slot, gen, 0i64)) < 0i64) : 0i64 : (t.counts[slot => int64] => int64);
+};
+
 // All levels of an image have been handed over.
 pub func:hand_over = NIL(ResourceStateTable->:t, int32:slot, uint32:gen, int64:stages, int64:layout) never fails {
     int64:level = 0i64;
