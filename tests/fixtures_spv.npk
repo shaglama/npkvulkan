@@ -163,7 +163,7 @@ pub func:two_colour_fragment = List<uint32>() never fails {
     pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...4i64]));
 };
 
-// Sums: each number of the second buffer is that of all in the first up to there. How many there are is the length of the first. Set 2, bindings 0 and 1.
+// Sums: each number of the second buffer is that of all in the first up to there, and of a number that the workgroup shares and that begins as 0. How many there are is the length of the first. Set 2, bindings 0 and 1.
 pub func:sum_compute = List<uint32>() never fails {
     SpirvBuilder:b = raw spirv_builder();
     Types:t = raw types_of(@b);
@@ -176,6 +176,7 @@ pub func:sum_compute = List<uint32>() never fails {
     uint32:bit = raw op_type_bool(@b);
     uint32:n0 = raw op_const_u32(@b, 0u32);
     uint32:n1 = raw op_const_u32(@b, 1u32);
+    uint32:shared_start = raw op_variable_from(@b, CLASS_WORKGROUP, t.u32, raw op_const_null(@b, t.u32));
     uint32:main_id = raw op_function(@b, t.nothing, t.run);
     uint32:begin = raw new_id(@b);
     uint32:head = raw new_id(@b);
@@ -186,11 +187,12 @@ pub func:sum_compute = List<uint32>() never fails {
     uint32:next_sum = raw new_id(@b);
     drop op_label(@b, begin);
     uint32:n = raw op2(@b, SPV_ARRAY_LENGTH, t.u32, from, 0u32);
+    uint32:start = raw op1(@b, SPV_LOAD, t.u32, shared_start);
     drop effect1(@b, SPV_BRANCH, head);
     drop op_label(@b, head);
     uint32[4]:pi = [n0, begin, next_i, more];
     uint32:i = raw op_value(@b, SPV_PHI, t.u32, pi[0i64...4i64]);
-    uint32[4]:ps = [n0, begin, next_sum, more];
+    uint32[4]:ps = [start, begin, next_sum, more];
     uint32:sum = raw op_value(@b, SPV_PHI, t.u32, ps[0i64...4i64]);
     uint32:go_on = raw op2(@b, SPV_U_LESS, bit, i, n);
     drop effect3(@b, SPV_LOOP_MERGE, done, more, 0u32);
@@ -209,8 +211,8 @@ pub func:sum_compute = List<uint32>() never fails {
     drop op_label(@b, done);
     uint32[3]:size = [n1, n1, n1];
     drop op_execution_mode(@b, main_id, MODE_LOCAL_SIZE_ID, size[0i64...3i64]);
-    uint32[2]:interface = [from, to];
-    pass (raw finish(@b, MODEL_COMPUTE, main_id, interface[0i64...2i64]));
+    uint32[3]:interface = [from, to, shared_start];
+    pass (raw finish(@b, MODEL_COMPUTE, main_id, interface[0i64...3i64]));
 };
 
 pub fixed int64:FIXTURES = 5i64;

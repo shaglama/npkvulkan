@@ -200,6 +200,7 @@ static const char *lacks(const struct candidate *c) {
     NEEDS(v13, dynamicRendering);
     NEEDS(v13, synchronization2);
     NEEDS(v13, maintenance4);
+    NEEDS(v13, shaderZeroInitializeWorkgroupMemory);
 #undef NEEDS
     if (c->api >= VK_API_VERSION_1_4 ? !f->v14.pushDescriptor : !has(c, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
         return "push descriptors";
@@ -362,6 +363,7 @@ static void choose_features(struct features *to, const struct candidate *c) {
     KEEP(v13, dynamicRendering);
     KEEP(v13, synchronization2);
     KEEP(v13, maintenance4);
+    KEEP(v13, shaderZeroInitializeWorkgroupMemory);
     KEEP(v13, shaderDemoteToHelperInvocation);
     KEEP(v13, shaderIntegerDotProduct);
     KEEP(v13, subgroupSizeControl);

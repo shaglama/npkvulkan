@@ -300,6 +300,11 @@ pub func:op_variable = uint32(SpirvBuilder->:b, uint32:class, uint32:to) never f
     uint32[2]:w = [raw op_type_pointer(b, class, to), class];
     pass (raw new_global(b, 59u32, true, w[0i64...2i64]));
 };
+// One that begins as a constant: for what the invocations of a workgroup share that is op_const_null, or nobody knows what is in it.
+pub func:op_variable_from = uint32(SpirvBuilder->:b, uint32:class, uint32:to, uint32:initial) never fails {
+    uint32[3]:w = [raw op_type_pointer(b, class, to), class, initial];
+    pass (raw new_global(b, 59u32, true, w[0i64...3i64]));
+};
 
 // Several things in one call for what comes from outside: a descriptor, an input or an output by its location, or one that the pipeline gives.
 pub func:op_resource = uint32(SpirvBuilder->:b, uint32:class, uint32:to, uint32:set, uint32:binding) never fails {
