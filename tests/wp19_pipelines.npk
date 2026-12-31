@@ -1,0 +1,112 @@
+mod:wp19_pipelines;
+
+use "../src/contracts/types_limits.npk".*;
+use "../src/contracts/wire_opcodes.npk".*;
+use "../src/encode/cmd_stream.npk".*;
+use "../src/encode/pipeline_cache.npk".*;
+use "../src/spirv/spirv_builder.npk".*;
+use "./batch.npk".*;
+use "./fixtures_spv.npk".*;
+use "./words.npk".*;
+
+func:caps = DeviceCaps(bool:two, bool:robust) never fails {
+    pass DeviceCaps{ api_version: VULKAN_1_4, vendor: 4318i64, device: 9000i64, driver_id: 1i64, driver_version: 1i64,
+                     cache_uuid: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 255u8], name: [], name_len: 0i64, is_cpu_device: true, max_push_const_bytes: 256i64,
+                     buf_img_granularity: 64i64, non_coherent_atom: 64i64, max_image_side: 4096i64, max_workgroup_invocations: 128i64, min_uniform_align: 16i64, min_storage_align: 16i64,
+                     max_bindless_images: 64i64, device_bytes: 0i64, memory_types: 1i64, memory_flags: [], timestamp_bits: 64i64, timestamp_ns_1024: 1024i64, host_image_copy: true, maintenance5: true,
+                     dual_src_blend: two, device_fault: false, demote: true, pipeline_robustness: robust, sampler_ycbcr: true, can_present_x11: false, can_export_dmabuf: false,
+                     same_device_as_display: false, implicit_sync: false, present_is_copy: false, transparent_surface: false, headless_surface: false, validation: false };
+};
+
+func:number_of = int64(PipelineFault:f) pure never fails {
+    pick (f) { (PipelineFault.None) { pass 0i64; }, (PipelineFault.BadShader) { pass 1i64; }, (PipelineFault.BadState) { pass 2i64; }, (PipelineFault.NotHere) { pass 3i64; }, (PipelineFault.NoScalarLayout) { pass 4i64; } }
+};
+
+// Cases: 1 bytes and a seed, for their checksum; 2 a cache file for the device above, whether it is one (1) or the data of one (2), which is then made a file; 3 a pipeline: its numbers in the order of
+// the record, with fixtures for shaders; 4 data that is stored in the folder and loaded again; 5 what is loaded from there as it is.
+func:run = NIL(string:path, string:folder) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) unbounded {
+        Case:c = raw case_at(b, at);
+        fixed uint8[]:d = b[c.from...c.to];
+        DeviceCaps:k = raw caps(c.n[3i64] == 0i64, c.n[4i64] == 0i64);
+        pick (c.n[0i64]) {
+            (1i64) { drop answer((raw xxh64(d, c.n[1i64] =>! uint64)) =>! int64, 0i64, 0i64, 0i64, d[0i64...0i64]); },
+            (2i64) {
+                if (c.n[1i64] == 1i64) { drop answer(raw cache_data_at(d, @k), 0i64, 0i64, 0i64, d[0i64...0i64]); }
+                else {
+                    List<uint8>:l = raw serialize_pipeline_cache_blob(d);
+                    drop answer(is (raw is_cache_of(d, @k)) : 1i64 : 0i64, raw cache_data_at(l[0i64...l.count], @k), 0i64, 0i64, l[0i64...l.count]);
+                }
+            },
+            (3i64) {
+                int64[64]:v = [];
+                int64:i = 0i64;
+                while ((i < 64i64) && (8i64 * i + 8i64 <= d.len)) decreases (64i64 - i) { v[i] = raw get64(d, 8i64 * i); i = i + 1i64; }
+                GraphicsPipelineDesc:p = raw quad_pipeline(v[0i64], raw fixture(v[1i64]), raw fixture(v[2i64]), 0i64, v[3i64]);
+                p.color_count = v[4i64];
+                i = 0i64;
+                while (i < 4i64) decreases (4i64 - i) { p.color[i] = v[5i64 + i]; i = i + 1i64; }
+                p.depth = v[9i64];
+                p.compare = v[10i64];
+                p.flags = v[11i64];
+                p.buffer_count = v[12i64];
+                p.attribute_count = v[13i64];
+                i = 0i64;
+                while (i < 8i64) decreases (8i64 - i) { p.buffers[i] = VertexBuffer{ stride: v[14i64 + (2i64 * i)], per_instance: v[15i64 + (2i64 * i)] != 0i64 }; i = i + 1i64; }
+                i = 0i64;
+                while (i < 4i64) decreases (4i64 - i) {
+                    p.attributes[i] = VertexAttribute{ location: v[30i64 + (4i64 * i)], from: v[31i64 + (4i64 * i)], format: v[32i64 + (4i64 * i)], offset: v[33i64 + (4i64 * i)] };
+                    i = i + 1i64;
+                }
+                PipelineFault:f = raw graphics_fault(@p, @k, c.n[1i64] == 0i64);
+                Out:o = raw out_make();
+                if (f == PipelineFault.None) {
+                    CmdEncoder:e = raw cmd_encoder();
+                    drop encode_graphics(@e, 1000i64, @p, 2000i64, 3000i64, 4000i64);
+                    i = 0i64;
+                    while (i < e.words.count) decreases (e.words.count - i) { drop put64(@o, e.words[i]); i = i + 1i64; }
+                }
+                ComputePipelineDesc:q = ComputePipelineDesc{ layout: v[0i64], shader: raw fixture(v[2i64]) };
+                drop answer(raw number_of(f), raw number_of(raw compute_fault(@q, @k, true)), p.vertex.count, p.fragment.count, o.bytes[0i64...o.n]);
+            },
+            (*) {
+                bool:stored = false;
+                if (c.n[0i64] == 4i64) { stored = raw store_pipeline_cache_file(folder, @k, d); }
+                List<uint8>:l = raw load_pipeline_cache_file(folder, @k);
+                drop answer(is (stored) : 1i64 : 0i64, 0i64, 0i64, 0i64, l[0i64...l.count]);
+            }
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 3i64) { drop run(string_from_bytes(argv[2i64].ptr, argv[2i64].len), string_from_bytes(argv[1i64].ptr, argv[1i64].len)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EVkFailed)         { exit 124i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

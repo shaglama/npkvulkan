@@ -343,5 +343,21 @@ pub func:cmd_pipeline_barrier2 = NIL(CmdEncoder->:e, fixed ImageBarrier[]:images
     pass NIL;
 };
 
+// For all memory. An image that begins where another one was needs it: a barrier of its own says nothing about what was written there before by way of the other.
+pub func:cmd_memory_barrier = NIL(CmdEncoder->:e, int64:before_stages, int64:before_access, int64:after_stages, int64:after_access) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    if (raw begin_cmd(e, OP_MEMORY_BARRIER, 4i64)) { drop put(e, before_stages); drop put(e, before_access); drop put(e, after_stages); drop put(e, after_access); }
+    pass NIL;
+};
+
 // Whether all that was said is there and nothing is left open.
 pub func:encoder_is_good = bool(CmdEncoder->:e) never fails { pass ((e.fault == EncodeFault.None) && (!e.rendering)); };
+
+// Whole commands of another encoder, from the word `from` to `to`, behind those that are here.
+pub func:append_words = NIL(CmdEncoder->:e, CmdEncoder->:other, int64:from, int64:to, int64:commands) never fails {
+    if ((from < 0i64) || (to < from) || (to > other.words.count) || (8i64 * (e.words.count + to - from) > MOST_BATCH_BYTES)) { drop refuse(e, EncodeFault.Full); pass NIL; }
+    int64:i = from;
+    while (i < to) decreases (to - i) { drop list_push(@e.words, other.words[i]); i = i + 1i64; }
+    e.commands = e.commands + commands;
+    pass NIL;
+};

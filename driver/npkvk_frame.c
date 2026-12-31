@@ -47,10 +47,16 @@ static bool in_level(const struct thing *t, int64_t level, int64_t x, int64_t y,
                   (long long)x, (long long)y, (long long)level);
 }
 
-/* how many images and buffers; then for each what barriers are of */
-static bool check_barriers(const int64_t *f, int64_t n) {
+/* Stages and accesses before and after, as types_limits.npk names them. */
+static bool are_scopes(const int64_t *f) {
     const int64_t stages = 2 | 8 | 0x780 | 0x800 | 0x4000 | 0x10000 | 0x100000000 | 0x400000000 | 0x3800000000;
     const int64_t accesses = 0x700007f8f;
+    return !((f[0] & ~stages) || (f[1] & ~accesses) || (f[2] & ~stages) || (f[3] & ~accesses)) ||
+           refuse("no such stages or accesses");
+}
+
+/* how many images and buffers; then for each what barriers are of */
+static bool check_barriers(const int64_t *f, int64_t n) {
     if (n < 2 || !IN(f[0], 0, NPKVK_MOST_BARRIERS) || !IN(f[1], 0, NPKVK_MOST_BARRIERS) || n != 2 + 9 * f[0] + 5 * f[1])
         return refuse("barriers with %lld fields", (long long)n);
     const int64_t *b = f + 2;
@@ -59,8 +65,7 @@ static bool check_barriers(const int64_t *f, int64_t n) {
         const struct thing *t = find(b[0], image ? IMAGE : BUFFER);
         if (!t) return false;
         if (!t->owner && !(image && t->i.foreign)) return refuse("a barrier for something without memory");
-        if ((b[1] & ~stages) || (b[3] & ~stages) || (b[2] & ~accesses) || (b[4] & ~accesses))
-            return refuse("no such stages or accesses");
+        if (!are_scopes(b + 1)) return false;
         if (image) {
             for (int k = 5; k < 7; k++)
                 switch (b[k]) {
@@ -199,6 +204,7 @@ bool check_frame_command(const int64_t *f, int64_t n) {
     const struct thing *t, *u;
     switch (drv.op) {
     case NPKVK_OP_BARRIERS: return outside() && check_barriers(f, n);
+    case NPKVK_OP_MEMORY_BARRIER: return outside() && has_fields(n, 4) && are_scopes(f);
     case NPKVK_OP_BEGIN_RENDERING: return outside() && check_begin(f, n);
     case NPKVK_OP_END_RENDERING:
         if (!inside() || !has_fields(n, 0)) return false;
@@ -528,6 +534,17 @@ int do_frame_command(const int64_t *f, int64_t n) {
     VkCommandBuffer c = now.slot->buffer;
     switch (drv.op) {
     case NPKVK_OP_BARRIERS: do_barriers(c, f); break;
+    case NPKVK_OP_MEMORY_BARRIER: {
+        const VkMemoryBarrier2 one = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                      .srcStageMask = (uint64_t)f[0],
+                                      .srcAccessMask = (uint64_t)f[1],
+                                      .dstStageMask = (uint64_t)f[2],
+                                      .dstAccessMask = (uint64_t)f[3]};
+        const VkDependencyInfo all = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &one};
+        vk.vkCmdPipelineBarrier2(c, &all);
+        break;
+    }
     case NPKVK_OP_BEGIN_RENDERING: do_begin(c, f); break;
     case NPKVK_OP_END_RENDERING: vk.vkCmdEndRendering(c); break;
     case NPKVK_OP_VIEWPORT: {

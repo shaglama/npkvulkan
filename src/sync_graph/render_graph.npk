@@ -1,0 +1,477 @@
+mod:render_graph;
+
+// A frame as a row of passes: what each of them draws into, reads and writes, and its commands. Out of that come the barriers between them. Passes whose results nobody looks at are left out, and images
+// that only live inside of the frame share memory when they aren't needed at the same time. The order of the passes stays as it was said: what a pass reads is what the passes before it wrote.
+use "../contracts/handles.npk".{GpuHandle, unpack_handle};
+use "../contracts/types_limits.npk".*;
+use "../contracts/wire_opcodes.npk".*;
+use "../encode/cmd_stream.npk".*;
+use "./hazard_tracker.npk".*;
+
+// Something that a pass uses is named by its handle, or, when it is an image that lives for this frame alone, by a number below zero, which transient_image gives.
+
+#[derive(Copy)]
+pub enum:PassKind = { Graphics; Compute; Transfer; };
+
+#[derive(Copy)]
+pub struct:GraphUse = {
+    int64:thing;
+    bool:is_image;
+    int64:level;
+    int64:stages; int64:access;
+    int64:layout;               // LAYOUT_UNDEFINED for buffers
+    bool:forget;                // nothing of what is in the image is needed
+};
+
+#[derive(Copy)]
+struct:GraphPass = {
+    PassKind:kind;
+    int64:first_use; int64:uses;
+    int64:words; int64:words_end; int64:commands;       // of the graph's encoder
+    bool:keeps;                 // somebody outside of the frame sees what it does
+    bool:alive;
+    int64:rendering;            // its place among these, or -1
+};
+
+struct:Rendering = { int64:x; int64:y; int64:width; int64:height; int64:colors; ColorTarget[4]:color; DepthTarget:depth; };
+
+#[derive(Copy)]
+pub struct:TransientDesc = { int64:format; int64:second_format; int64:width; int64:height; int64:usage; };
+
+#[derive(Copy)]
+pub struct:TransientImage = {
+    TransientDesc:desc;
+    int64:first; int64:last;            // the first and the last pass that uses it, or -1
+    int64:bytes; int64:align;           // what the driver says that it needs
+    int64:offset;                       // its place in the memory for all of them, or -1
+    int64:handle;                       // of an image that is like that, at this place
+};
+
+// Where a transient image is named in the commands of a pass, to be replaced by its handle.
+#[derive(Copy)]
+struct:Patch = { int64:word; int64:thing; };
+
+#[derive(Copy)]
+pub enum:GraphFault = {
+    None;
+    OutsidePass;                // a use or a command where no pass is open, or a pass in a pass
+    TwoLayouts;                 // a pass uses an image in two ways that can't be at the same time
+    Unwritten;                  // a pass reads an image of this frame that no pass has written
+    BadCommands;                // the encoder has refused one; its own fault says why
+    BadThing;                   // a number that is no transient image, or a handle that isn't tracked
+    TooMuch;                    // of anything
+};
+
+pub struct:RenderGraph = {
+    CmdEncoder:commands;                // the commands of all passes: write into this one between the begin and the end of a pass
+    List<GraphPass>:passes;
+    List<GraphUse>:uses;
+    List<Rendering>:renderings;
+    List<TransientImage>:transients;
+    List<Patch>:patches;
+    bool:open;
+    GraphFault:fault;
+    int64:culled;                       // passes that were left out
+};
+
+pub fixed int64:MOST_PASSES = 1024i64;
+pub fixed int64:MOST_TRANSIENTS = 256i64;
+
+pub func:render_graph = RenderGraph() never fails {
+    pass RenderGraph{ commands: raw cmd_encoder(), passes: raw list_init::<GraphPass>(32i64), uses: raw list_init::<GraphUse>(128i64), renderings: raw list_init::<Rendering>(16i64),
+                      transients: raw list_init::<TransientImage>(16i64), patches: raw list_init::<Patch>(16i64), open: false, fault: GraphFault.None, culled: 0i64 };
+};
+// Begins a new frame with the same memory.
+pub func:reset_graph = NIL(RenderGraph->:g) never fails {
+    drop reset_encoder(@g.commands);
+    drop list_clear(@g.passes);
+    drop list_clear(@g.uses);
+    drop list_clear(@g.renderings);
+    drop list_clear(@g.transients);
+    drop list_clear(@g.patches);
+    g.open = false;
+    g.fault = GraphFault.None;
+    g.culled = 0i64;
+    pass NIL;
+};
+
+func:refuse = NIL(RenderGraph->:g, GraphFault:f) never fails { if (g.fault == GraphFault.None) { g.fault = f; } pass NIL; };
+
+// An image for this frame alone. What is in it before the first pass that writes to it is nothing.
+pub func:transient_image = int64(RenderGraph->:g, TransientDesc:d) never fails {
+    if (g.transients.count >= MOST_TRANSIENTS) { drop refuse(g, GraphFault.TooMuch); pass 0i64; }
+    drop list_push(@g.transients, TransientImage{ desc: d, first: -1i64, last: -1i64, bytes: 0i64, align: 1i64, offset: -1i64, handle: 0i64 });
+    pass (0i64 - g.transients.count);
+};
+
+func:transient_at = int64(RenderGraph->:g, int64:thing) never fails { int64:i = -1i64 - thing; pass (is ((thing < 0i64) && (i < g.transients.count)) : i : -1i64); };
+
+// --- Passes
+
+func:begin_pass = NIL(RenderGraph->:g, PassKind:kind, int64:rendering) never fails {
+    if (g.open) { drop refuse(g, GraphFault.OutsidePass); pass NIL; }
+    if (g.passes.count >= MOST_PASSES) { drop refuse(g, GraphFault.TooMuch); pass NIL; }
+    int64:at = g.commands.words.count;
+    drop list_push(@g.passes, GraphPass{ kind: kind, first_use: g.uses.count, uses: 0i64, words: at, words_end: at, commands: g.commands.commands, keeps: false, alive: false, rendering: rendering });
+    g.commands.pipeline = 0i64;                 // each pass binds what it needs: the one before it may be left out
+    g.open = true;
+    pass NIL;
+};
+
+// Something that the open pass uses. More than one way at the same time becomes a single one, as long as the layout is the same.
+pub func:pass_uses = NIL(RenderGraph->:g, GraphUse:u) never fails {
+    if (!g.open) { drop refuse(g, GraphFault.OutsidePass); pass NIL; }
+    if ((u.thing == 0i64) || ((u.thing < 0i64) && ((raw transient_at(g, u.thing)) < 0i64))) { drop refuse(g, GraphFault.BadThing); pass NIL; }
+    int64:p = g.passes.count - 1i64;
+    int64:i = g.passes[p].first_use;
+    while (i < g.uses.count) decreases (g.uses.count - i) {
+        GraphUse:o = g.uses[i];
+        if ((o.thing == u.thing) && (o.level == u.level)) {
+            if (o.layout != u.layout) { drop refuse(g, GraphFault.TwoLayouts); pass NIL; }
+            o.stages = o.stages | u.stages;
+            o.access = o.access | u.access;
+            o.forget = (o.forget && u.forget);
+            g.uses[i] = o;
+            pass NIL;
+        }
+        i = i + 1i64;
+    }
+    drop list_push(@g.uses, u);
+    g.passes[p].uses = g.passes[p].uses + 1i64;
+    // What is written to something from outside of the frame is seen there
+    if ((u.thing > 0i64) && ((u.access & ALL_WRITES) != 0i64)) { g.passes[p].keeps = true; }
+    pass NIL;
+};
+
+// The usual ways to use something
+pub func:pass_samples = NIL(RenderGraph->:g, int64:image, int64:stages) never fails {
+    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: 0i64, stages: stages, access: ACCESS_SAMPLED_READ, layout: LAYOUT_READ_ONLY, forget: false });
+    pass NIL;
+};
+pub func:pass_copies_from = NIL(RenderGraph->:g, int64:image, int64:level) never fails {
+    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: level, stages: STAGE_COPY, access: ACCESS_COPY_READ, layout: LAYOUT_COPY_FROM, forget: false });
+    pass NIL;
+};
+pub func:pass_copies_to = NIL(RenderGraph->:g, int64:image, int64:level, bool:all_of_it) never fails {
+    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: level, stages: STAGE_COPY, access: ACCESS_COPY_WRITE, layout: LAYOUT_COPY_TO, forget: all_of_it });
+    pass NIL;
+};
+pub func:pass_uses_buffer = NIL(RenderGraph->:g, int64:buffer_handle, int64:stages, int64:access) never fails {
+    drop pass_uses(g, GraphUse{ thing: buffer_handle, is_image: false, level: 0i64, stages: stages, access: access, layout: LAYOUT_UNDEFINED, forget: false });
+    pass NIL;
+};
+
+// A pass that draws into these images. `covers` says that the area is all of them: what they are cleared to is then all that is left of what was there. Its commands go into `commands` until the pass ends.
+pub func:add_graphics_pass = NIL(RenderGraph->:g, int64:x, int64:y, int64:width, int64:height, fixed ColorTarget[]:colors, DepthTarget:depth, bool:covers) never fails {
+    if (colors.len > MOST_COLORS) { drop refuse(g, GraphFault.TooMuch); pass NIL; }
+    Rendering:r = Rendering{ x: x, y: y, width: width, height: height, colors: colors.len, color: [], depth: depth };
+    drop begin_pass(g, PassKind.Graphics, g.renderings.count);
+    if (g.fault != GraphFault.None) { pass NIL; }
+    int64:i = 0i64;
+    while (i < colors.len) decreases (colors.len - i) {
+        ColorTarget:c = colors[i];
+        r.color[i] = c;
+        bool:nothing = (covers && ((c.what & 3i64) != RENDER_LOAD));
+        drop pass_uses(g, GraphUse{ thing: c.image, is_image: true, level: 0i64, stages: STAGE_COLOR, access: ACCESS_COLOR_READ | ACCESS_COLOR_WRITE, layout: LAYOUT_ATTACHMENT, forget: nothing });
+        i = i + 1i64;
+    }
+    if (depth.image != 0i64) {
+        bool:nothing = (covers && ((depth.what & 3i64) != RENDER_LOAD));
+        drop pass_uses(g, GraphUse{ thing: depth.image, is_image: true, level: 0i64, stages: STAGE_EARLY_DEPTH | STAGE_LATE_DEPTH, access: ACCESS_DEPTH_READ | ACCESS_DEPTH_WRITE, layout: LAYOUT_ATTACHMENT,
+                                    forget: nothing });
+    }
+    drop list_push(@g.renderings, move(r));
+    g.commands.rendering = true;                // the encoder lets a pass draw; the command that begins it is written when it is known that it stays
+    pass NIL;
+};
+pub func:add_compute_pass = NIL(RenderGraph->:g) never fails { drop begin_pass(g, PassKind.Compute, -1i64); pass NIL; };
+pub func:add_transfer_pass = NIL(RenderGraph->:g) never fails { drop begin_pass(g, PassKind.Transfer, -1i64); pass NIL; };
+
+pub func:end_pass = NIL(RenderGraph->:g) never fails {
+    if (!g.open) { drop refuse(g, GraphFault.OutsidePass); pass NIL; }
+    int64:p = g.passes.count - 1i64;
+    g.passes[p].words_end = g.commands.words.count;
+    g.passes[p].commands = g.commands.commands - g.passes[p].commands;
+    g.commands.rendering = false;
+    g.open = false;
+    if (g.commands.fault != EncodeFault.None) { drop refuse(g, GraphFault.BadCommands); }
+    pass NIL;
+};
+
+// How an image has to be left when the frame is over, for whoever has it next.
+pub func:leave_image = NIL(RenderGraph->:g, int64:image, int64:stages, int64:access, int64:layout) never fails {
+    drop begin_pass(g, PassKind.Transfer, -1i64);
+    drop pass_uses(g, GraphUse{ thing: image, is_image: true, level: 0i64, stages: stages, access: access, layout: layout, forget: false });
+    if (g.open) { g.passes[g.passes.count - 1i64].keeps = true; }
+    drop end_pass(g);
+    pass NIL;
+};
+
+// The same as cmd_push_descriptors and the copies of an image, for the open pass; here an image may be one of this frame.
+pub func:graph_push_descriptors = NIL(RenderGraph->:g, fixed PushedDescriptor[]:all) never fails {
+    int64:at = g.commands.words.count;
+    drop cmd_push_descriptors(@g.commands, all);
+    if (g.commands.words.count == at) { pass NIL; }
+    int64:i = 0i64;
+    while (i < all.len) decreases (all.len - i) {
+        if (all[i].thing < 0i64) { drop list_push(@g.patches, Patch{ word: at + 3i64 + (5i64 * i), thing: all[i].thing }); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+pub func:graph_copy_image = NIL(RenderGraph->:g, int64:from, int64:from_x, int64:from_y, int64:to, ImagePart:p) never fails {
+    int64:at = g.commands.words.count;
+    drop cmd_copy_image(@g.commands, from, from_x, from_y, to, p);
+    if (g.commands.words.count == at) { pass NIL; }
+    if (from < 0i64) { drop list_push(@g.patches, Patch{ word: at + 1i64, thing: from }); }
+    if (to < 0i64) { drop list_push(@g.patches, Patch{ word: at + 4i64, thing: to }); }
+    pass NIL;
+};
+
+// --- What stays
+
+// Finds out which passes are needed, and from which to which pass each image of the frame is. True when the graph makes sense.
+pub func:compile_render_graph = bool(RenderGraph->:g) never fails {
+    if (g.open) { drop refuse(g, GraphFault.OutsidePass); }
+    if (g.fault != GraphFault.None) { pass false; }
+    List<bool>:wanted = raw list_init::<bool>(16i64);
+    int64:t = 0i64;
+    while (t < g.transients.count) decreases (g.transients.count - t) {
+        drop list_push(@wanted, false);
+        g.transients[t].first = -1i64;
+        g.transients[t].last = -1i64;
+        t = t + 1i64;
+    }
+    g.culled = 0i64;
+    // From the last to the first: a pass is needed when somebody outside sees what it writes, or a later pass that is needed reads it
+    int64:p = g.passes.count;
+    while (p > 0i64) decreases p {
+        p = p - 1i64;
+        GraphPass:q = g.passes[p];
+        bool:alive = q.keeps;
+        int64:i = 0i64;
+        while (i < q.uses) decreases (q.uses - i) {
+            GraphUse:u = g.uses[q.first_use + i];
+            t = raw transient_at(g, u.thing);
+            if ((t >= 0i64) && ((u.access & ALL_WRITES) != 0i64)) { alive = (alive || wanted[t]); }
+            i = i + 1i64;
+        }
+        g.passes[p].alive = alive;
+        if (!alive) { g.culled = g.culled + 1i64; }
+        i = 0i64;
+        while (alive && (i < q.uses)) decreases (q.uses - i) {
+            GraphUse:u = g.uses[q.first_use + i];
+            t = raw transient_at(g, u.thing);
+            if (t >= 0i64) {
+                wanted[t] = (!u.forget);
+                g.transients[t].first = p;
+                if (g.transients[t].last < 0i64) { g.transients[t].last = p; }
+            }
+            i = i + 1i64;
+        }
+    }
+    t = 0i64;
+    while (t < g.transients.count) decreases (g.transients.count - t) { if (wanted[t]) { drop refuse(g, GraphFault.Unwritten); } t = t + 1i64; }
+    pass (g.fault == GraphFault.None);
+};
+
+func:round_up = int64(int64:v, int64:align) pure never fails { int64:a = is (align < 1i64) : 1i64 : align; pass (((v + a - 1i64) / a) * a); };
+
+// Gives each image of the frame that is needed a place in one piece of memory: the lowest that is free as long as the image is needed, the largest images first. `bytes` and `align` of each have to be
+// set. How large the piece has to be.
+pub func:place_transients = int64(RenderGraph->:g) never fails {
+    int64:n = g.transients.count;
+    int64:most = 0i64;
+    int64:t = 0i64;
+    while (t < n) decreases (n - t) { g.transients[t].offset = -1i64; t = t + 1i64; }
+    int64:round = 0i64;
+    while (round < n) decreases (n - round) {
+        round = round + 1i64;
+        int64:next_one = -1i64;
+        t = 0i64;
+        while (t < n) decreases (n - t) {
+            if ((g.transients[t].offset < 0i64) && (g.transients[t].first >= 0i64)) {
+                if (next_one < 0i64) { next_one = t; }
+                else if (g.transients[t].bytes > g.transients[next_one].bytes) { next_one = t; }
+            }
+            t = t + 1i64;
+        }
+        if (next_one < 0i64) { pass most; }
+        int64:first = g.transients[next_one].first;
+        int64:last = g.transients[next_one].last;
+        int64:bytes = g.transients[next_one].bytes;
+        int64:align = g.transients[next_one].align;
+        // Upwards from 0, behind each one that is in the way, until none is
+        int64:at = 0i64;
+        int64:tries = n;
+        bool:moved = true;
+        while (moved && (tries > 0i64)) decreases tries {
+            tries = tries - 1i64;
+            moved = false;
+            int64:lowest_end = -1i64;
+            t = 0i64;
+            while (t < n) decreases (n - t) {
+                int64:o = g.transients[t].offset;
+                if (o >= 0i64) {
+                    bool:together = ((g.transients[t].first <= last) && (first <= g.transients[t].last));
+                    int64:ends = o + g.transients[t].bytes;
+                    if (together && (o < at + bytes) && (at < ends) && ((lowest_end < 0i64) || (ends < lowest_end))) { lowest_end = ends; }
+                }
+                t = t + 1i64;
+            }
+            if (lowest_end >= 0i64) { at = raw round_up(lowest_end, align); moved = true; }
+        }
+        g.transients[next_one].offset = at;
+        if (at + bytes > most) { most = at + bytes; }
+    }
+    pass most;
+};
+
+// --- The images that stand for them. An image stays at its place in memory for good, so that there is one for each kind and place that was ever needed; a frame like the one before finds all of them.
+
+#[derive(Copy)]
+pub struct:PooledImage = {
+    TransientDesc:desc;
+    int64:bytes; int64:align; int64:type_bits;          // what the driver says that it needs
+    int64:offset;
+    int64:handle;
+    int64:frame;                                        // the last one that used it
+};
+pub struct:TransientPool = { List<PooledImage>:images; int64:frame; };
+pub func:transient_pool = TransientPool() never fails { pass TransientPool{ images: raw list_init::<PooledImage>(16i64), frame: 0i64 }; };
+
+func:same_kind = bool(TransientDesc:a, TransientDesc:b) pure never fails {
+    pass ((a.format == b.format) && (a.second_format == b.second_format) && (a.width == b.width) && (a.height == b.height) && (a.usage == b.usage));
+};
+// Any image of this kind, to know what such an image needs, or -1.
+pub func:pooled_like = int64(TransientPool->:l, TransientDesc:d) never fails {
+    int64:i = 0i64;
+    while (i < l.images.count) decreases (l.images.count - i) { if (raw same_kind(l.images[i].desc, d)) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+// The image of this kind at this place, or 0 when it has to be made first. Two images of one frame are never at the same place at the same time, but one can take the place of the other: so an image can be
+// used by several of them.
+pub func:pooled_at = int64(TransientPool->:l, TransientDesc:d, int64:offset) never fails {
+    int64:i = 0i64;
+    while (i < l.images.count) decreases (l.images.count - i) {
+        if ((l.images[i].offset == offset) && (raw same_kind(l.images[i].desc, d))) { l.images[i].frame = l.frame; pass l.images[i].handle; }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+pub func:pool_image = NIL(TransientPool->:l, PooledImage:m) never fails { drop list_push(@l.images, m); l.images[l.images.count - 1i64].frame = l.frame; pass NIL; };
+// One that no frame has needed for so long, taken out of the pool, or 0: to be called until there is none.
+pub func:pool_unused = int64(TransientPool->:l, int64:frames) never fails {
+    int64:i = 0i64;
+    while (i < l.images.count) decreases (l.images.count - i) {
+        if (l.images[i].frame + frames < l.frame) { int64:h = l.images[i].handle; discard(raw list_swap_remove(@l.images, i)); pass h; }
+        i = i + 1i64;
+    }
+    pass 0i64;
+};
+
+// --- The commands of the frame
+
+func:handle_of = int64(RenderGraph->:g, int64:thing) never fails {
+    int64:t = raw transient_at(g, thing);
+    pass (is (t >= 0i64) : g.transients[t].handle : thing);
+};
+
+struct:Waiting = { ImageBarrier[64]:images; int64:image_count; BufferBarrier[64]:buffers; int64:buffer_count; };
+func:flush = NIL(CmdEncoder->:e, Waiting->:w) never fails {
+    drop cmd_pipeline_barrier2(e, w.images[0i64...w.image_count], w.buffers[0i64...w.buffer_count]);
+    w.image_count = 0i64;
+    w.buffer_count = 0i64;
+    pass NIL;
+};
+
+// The images of the frame that begin with this pass: whoever had their memory before, in this frame or in an earlier one, has to be done with it.
+func:begin_transients = NIL(RenderGraph->:g, int64:pass_number, TransientPool->:pool, ResourceStateTable->:states, CmdEncoder->:out) never fails {
+    Scope:before = Scope{ stages: 0i64, access: 0i64 };
+    Scope:after = Scope{ stages: 0i64, access: 0i64 };
+    GraphPass:q = g.passes[pass_number];
+    int64:i = 0i64;
+    while (i < q.uses) decreases (q.uses - i) {
+        GraphUse:u = g.uses[q.first_use + i];
+        int64:t = raw transient_at(g, u.thing);
+        if (t >= 0i64) { if (g.transients[t].first == pass_number) { after.stages = after.stages | u.stages; after.access = after.access | u.access; } }
+        i = i + 1i64;
+    }
+    i = is (after.stages == 0i64) : q.uses : 0i64;
+    while (i < q.uses) decreases (q.uses - i) {
+        GraphUse:u = g.uses[q.first_use + i];
+        int64:t = raw transient_at(g, u.thing);
+        if (t >= 0i64) {
+            TransientImage:m = g.transients[t];
+            if (m.first == pass_number) {
+                int64:k = 0i64;
+                while (k < pool.images.count) decreases (pool.images.count - k) {
+                    PooledImage:o = pool.images[k];
+                    if ((o.offset < m.offset + m.bytes) && (m.offset < o.offset + o.bytes)) {
+                        GpuHandle:h = raw unpack_handle(o.handle);
+                        Scope:s = raw give_up_memory(states, h.slot, h.gen, after.stages, (m.offset <= o.offset) && (o.offset + o.bytes <= m.offset + m.bytes));
+                        before.stages = before.stages | s.stages;
+                        before.access = before.access | s.access;
+                    }
+                    k = k + 1i64;
+                }
+                GpuHandle:h = raw unpack_handle(m.handle);
+                drop begin_behind(states, h.slot, h.gen, u.stages);
+            }
+        }
+        i = i + 1i64;
+    }
+    if (before.stages != 0i64) { drop cmd_memory_barrier(out, before.stages, before.access, after.stages, after.access); }
+    pass NIL;
+};
+
+// Writes the passes that are needed to `out`, with the barriers that `states` says they need. The images of the frame have to have their handles, which are those of `pool`, and all has to be tracked.
+pub func:encode_render_graph = bool(RenderGraph->:g, TransientPool->:pool, ResourceStateTable->:states, CmdEncoder->:out) never fails {
+    int64:i = 0i64;
+    while (i < g.patches.count) decreases (g.patches.count - i) { Patch:h = g.patches[i]; int64:v = raw handle_of(g, h.thing); g.commands.words[h.word] = v; i = i + 1i64; }
+    Waiting:w = Waiting{ images: [], image_count: 0i64, buffers: [], buffer_count: 0i64 };
+    int64:p = 0i64;
+    while (p < g.passes.count) decreases (g.passes.count - p) {
+        GraphPass:q = g.passes[p];
+        if (q.alive) { drop begin_transients(g, p, pool, states, out); }
+        p = p + 1i64;
+        i = is (q.alive) : 0i64 : q.uses;
+        while (i < q.uses) decreases (q.uses - i) {
+            GraphUse:u = g.uses[q.first_use + i];
+            i = i + 1i64;
+            int64:thing = raw handle_of(g, u.thing);
+            GpuHandle:h = raw unpack_handle(thing);
+            if ((raw state_place(states, h.slot, h.gen, u.level)) < 0i64) { drop refuse(g, GraphFault.BadThing); pass false; }
+            Sync2Barrier:b = raw use_resource(states, h.slot, h.gen, u.level, u.stages, u.access, u.layout, u.forget);
+            if (b.needed) {
+                if (u.is_image) {
+                    if (w.image_count >= 64i64) { drop flush(out, @w); }
+                    w.images[w.image_count] = ImageBarrier{ image: thing, before_stages: b.before_stages, before_access: b.before_access, after_stages: b.after_stages, after_access: b.after_access,
+                                                            before_layout: b.before_layout, after_layout: b.after_layout, level: u.level, levels: 1i64 };
+                    w.image_count = w.image_count + 1i64;
+                }
+                else {
+                    if (w.buffer_count >= 64i64) { drop flush(out, @w); }
+                    w.buffers[w.buffer_count] = BufferBarrier{ buffer_handle: thing, before_stages: b.before_stages, before_access: b.before_access, after_stages: b.after_stages, after_access: b.after_access };
+                    w.buffer_count = w.buffer_count + 1i64;
+                }
+            }
+        }
+        if (q.alive) {
+            drop flush(out, @w);
+            if (q.rendering >= 0i64) {
+                Rendering->:r = @g.renderings[q.rendering];
+                ColorTarget[4]:c = r.color;
+                int64:k = 0i64;
+                while (k < 4i64) decreases (4i64 - k) { c[k].image = raw handle_of(g, c[k].image); k = k + 1i64; }
+                DepthTarget:d = r.depth;
+                d.image = raw handle_of(g, d.image);
+                drop cmd_begin_rendering(out, r.x, r.y, r.width, r.height, c[0i64...r.colors], d);
+            }
+            drop append_words(out, @g.commands, q.words, q.words_end, q.commands);
+            if (q.rendering >= 0i64) { drop cmd_end_rendering(out); }
+        }
+    }
+    if (!(raw encoder_is_good(out))) { drop refuse(g, GraphFault.BadCommands); pass false; }
+    pass true;
+};

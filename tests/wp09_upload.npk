@@ -1,0 +1,146 @@
+mod:wp09_upload;
+
+use "../../nitpick/lib/nbridge.npk".*;
+use "../src/contracts/types_limits.npk".*;
+use "../src/contracts/wire_opcodes.npk".*;
+use "../src/encode/cmd_stream.npk".*;
+use "../src/encode/descriptor_table.npk".*;
+use "../src/memory/upload_ring.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:put_commands = NIL(Out->:o, CmdEncoder->:e) never fails {
+    int64:i = 0i64;
+    drop put64(o, e.words.count);
+    while (i < e.words.count) decreases (e.words.count - i) { drop put64(o, e.words[i]); i = i + 1i64; }
+    drop reset_encoder(e);
+    pass NIL;
+};
+
+// Cases: 1 a ring of a size, with steps of three numbers (0 a piece of bytes and alignment, 1 a frame ends with a value, 2 the GPU is done with a value, 3 how much room there is, and what is waited for);
+// 2 a table with so many places, with steps (0 an image goes in, 1 a place is given back after a frame, 2 the GPU is done with a frame, 3 what is at a place); 3 bands; 4 a layout, and whether what is
+// pushed fits it.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) unbounded {
+        Case:c = raw case_at(b, at);
+        Out:o = raw out_make();
+        int64:p = c.from;
+        int64:x = 0i64;
+        pick (c.n[0i64]) {
+            (1i64) {
+                FrameUploadRing:r = raw upload_ring(c.n[1i64]);
+                x = r.size;
+                while (p + 24i64 <= c.to) decreases (c.to - p) {
+                    int64:v = raw get64(b, p + 8i64);
+                    pick (raw get64(b, p)) {
+                        (0i64) { drop put64(@o, raw ring_take(@r, v, raw get64(b, p + 16i64))); },
+                        (1i64) { drop ring_submitted(@r, v); },
+                        (2i64) { drop ring_completed(@r, v); },
+                        (*) { drop put64(@o, raw ring_room(@r)); drop put64(@o, raw ring_waits_for(@r)); }
+                    }
+                    p = p + 24i64;
+                }
+            },
+            (2i64) {
+                CmdEncoder:e = raw cmd_encoder();
+                BindlessTextureTable:t = raw texture_table(@e, c.n[1i64], 99i64);
+                drop put_commands(@o, @e);
+                while (p + 24i64 <= c.to) decreases (c.to - p) {
+                    int64:v = raw get64(b, p + 8i64);
+                    pick (raw get64(b, p)) {
+                        (0i64) { drop put64(@o, raw table_add(@t, @e, v)); },
+                        (1i64) { drop put64(@o, is (raw table_remove(@t, v, raw get64(b, p + 16i64))) : 1i64 : 0i64); },
+                        (2i64) { drop table_collect(@t, @e, v); drop put64(@o, 0i64); },
+                        (*) { drop put64(@o, raw table_image(@t, v)); }
+                    }
+                    drop put_commands(@o, @e);
+                    p = p + 24i64;
+                }
+            },
+            (3i64) {
+                while (p + 24i64 <= c.to) decreases (c.to - p) {
+                    drop put64(@o, raw band_rows(raw get64(b, p), raw get64(b, p + 8i64), raw get64(b, p + 16i64)));
+                    UploadWay:w = raw upload_way(((raw get64(b, p)) & 1i64) == 1i64, raw get64(b, p + 8i64), ((raw get64(b, p)) & 2i64) == 2i64);
+                    drop put64(@o, is (w == UploadWay.ByCpu) : 1i64 : 0i64);
+                    p = p + 24i64;
+                }
+            },
+            (*) {
+                LayoutDesc:l = raw layout_desc(16i64, IN_VERTEX, true);
+                l.always = 7i64;
+                int64:n = c.n[1i64];
+                while (n > 0i64) decreases n {
+                    n = n - 1i64;
+                    drop put64(@o, is (raw add_binding(@l, raw get64(b, p), raw get64(b, p + 8i64), raw get64(b, p + 16i64))) : 1i64 : 0i64);
+                    p = p + 24i64;
+                }
+                PushedDescriptor[40]:d = [];
+                while ((n < 40i64) && (p + 16i64 <= c.to)) decreases (40i64 - n) {
+                    d[n] = PushedDescriptor{ binding: raw get64(b, p), type: raw get64(b, p + 8i64), thing: 5i64, offset: 0i64, bytes: 64i64, sampler: 6i64 };
+                    n = n + 1i64;
+                    p = p + 16i64;
+                }
+                drop put64(@o, is (raw fits_layout(@l, d[0i64...n])) : 1i64 : 0i64);
+                CmdEncoder:e = raw cmd_encoder();
+                drop encode_layout(@e, 55i64, @l);
+                drop put_commands(@o, @e);
+            }
+        }
+        drop answer(x, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+// A ring in any state that there can be stays inside of itself.
+pub func:proof_ring = int32() never fails {
+    FrameUploadRing:r = raw upload_ring(raw veil_any(1i64));
+    int64:i = 0i64;
+    int64:bad = 0i64;
+    while (i < 100i64) decreases (100i64 - i) {
+        int64:n = raw ring_take(@r, raw veil_int(2i64, 0i64, 100i64), 16i64);
+        if (n > MOST_RING_BYTES) { bad = 1i64; }
+        drop ring_submitted(@r, i);
+        drop ring_completed(@r, raw veil_int(3i64, 0i64, 100i64));
+        i = i + 1i64;
+    }
+    if (bad != 0i64) { pass 1i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); exit 0i32; }
+    exit raw proof_ring();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EDriverSpawn)      { exit 118i32; },
+        (EDriverFault)      { exit 119i32; },
+        (EDriverDeadline)   { exit 120i32; },
+        (EDriverProtocol)   { exit 121i32; },
+        (EDriverError)      { exit 122i32; },
+        (EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, DeadlineExceeded) { exit 123i32; },
+        (EVkContextLost, EVkDeviceLost, EVkUnsupported, EVkOutOfMemory, EVkFailed) { exit 124i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

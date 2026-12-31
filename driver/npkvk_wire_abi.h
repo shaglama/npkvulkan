@@ -67,6 +67,7 @@
 #define NPKVK_OP_STAGE             0x0213  /* place in the region for pictures, bytes, buffer, offset: copied at once, before the GPU begins */
 #define NPKVK_OP_TIMESTAMP         0x0214  /* number of the time */
 #define NPKVK_OP_READ_TIMES        0x0215  /* how many, reply: the last frame with times that is over, or 0, and these times in ticks */
+#define NPKVK_OP_MEMORY_BARRIER    0x0216  /* stages and accesses before, and after, for all of the memory: for images that were made in the place of others */
 
 /* For tests, in a driver that is built for it */
 #define NPKVK_OP_FAULT             0x04f0  /* what, two numbers: 1 crashes, 2 hangs for so many milliseconds, 3 spoils the ring, 4 puts the second number in the place of word `first` of */

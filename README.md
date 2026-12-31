@@ -22,9 +22,10 @@ A Vulkan binding for the [npkgui](https://github.com/shaglama/npkgui) stack, in 
 | `driver` | The driver's process, in C, with Khronos' headers. `scripts/build_driver.sh` builds it; nothing of Vulkan has to be installed for that |
 | `src/bridge` | Starts it, speaks with it, and finds out when something is wrong with it |
 | `src/contracts` | Handles, Vulkan's numbers, and what goes over the wire |
-| `src/memory` | Places in large pieces of GPU memory |
+| `src/memory` | Places in large pieces of GPU memory, and the ring that uploads go through |
 | `src/spirv` | A builder of SPIR-V, and a validator by Khronos' grammar for modules from anywhere |
-| `src/sync_graph`, `src/encode` | The barriers that a frame needs, and its commands |
+| `src/sync_graph` | A frame as a graph of passes: the barriers between them, and memory for images that live only in it |
+| `src/encode` | Its commands, the table of images, and pipelines with the file that keeps what was compiled |
 
 `scripts/ci.sh` runs every test. It needs Linux on x86-64, `npkc`, LLVM 20.1.8, a C compiler, Python 3.14, `spirv-tools`, Mesa's lavapipe, Khronos' validation layer (`python3 tests/suite.py --references` gets it where it isn't installed) and NIKOS, and [Nitpick](https://github.com/alternative-intelligence-cp/nitpick) checked out
 next to this repository.

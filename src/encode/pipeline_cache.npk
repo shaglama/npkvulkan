@@ -1,0 +1,310 @@
+mod:pipeline_cache;
+
+// Pipelines as plain records, and what the device has compiled of them, kept in a file between two runs. Such a file may be damaged, of another device, or not ours at all: the driver never gets to see
+// one that isn't exactly what it wrote itself.
+use "../contracts/types_limits.npk".{DeviceCaps, EVkFailed, format_bytes, is_depth_format};
+use "../contracts/wire_opcodes.npk".*;
+use "../spirv/spirv_validator.npk".{SpirvReport, SpirvValError, validate_spirv_module};
+use "./cmd_stream.npk".*;
+
+#[derive(Copy)]
+pub struct:VertexBuffer = { int64:stride; bool:per_instance; };
+#[derive(Copy)]
+pub struct:VertexAttribute = { int64:location; int64:from; int64:format; int64:offset; };
+
+pub struct:GraphicsPipelineDesc = {
+    int64:layout;                       // its handle
+    List<uint32>:vertex;                // SPIR-V, with "main"
+    List<uint32>:fragment;
+    int64:color_count;
+    int64[4]:color;                     // formats of what is drawn into
+    int64:depth;                        // and of the depth image, or 0
+    int64:blend;                        // BLEND_*
+    int64:compare;                      // COMPARE_*
+    int64:flags;                        // PIPE_*
+    int64:buffer_count;
+    VertexBuffer[8]:buffers;
+    int64:attribute_count;
+    VertexAttribute[16]:attributes;
+};
+pub struct:ComputePipelineDesc = { int64:layout; List<uint32>:shader; };
+
+// A pipeline of quads that shaders make of nothing but the numbers of their vertices, drawn over what is there.
+pub func:quad_pipeline = GraphicsPipelineDesc(int64:layout, move List<uint32>:vertex, move List<uint32>:fragment, int64:color, int64:blend) never fails {
+    pass GraphicsPipelineDesc{ layout: layout, vertex: move(vertex), fragment: move(fragment), color_count: 1i64, color: [color, 0i64, 0i64, 0i64], depth: 0i64, blend: blend, compare: COMPARE_ALWAYS,
+                               flags: PIPE_STRIP, buffer_count: 0i64, buffers: [], attribute_count: 0i64, attributes: [] };
+};
+
+#[derive(Copy)]
+pub enum:PipelineFault = {
+    None;
+    BadShader;                  // spirv_validator.npk doesn't take it, or it has no entry for its stage
+    BadState;                   // numbers that make no sense, alone or together
+    NotHere;                    // the device can't do it: two colours for blending, or robust pipelines
+    NoScalarLayout;             // the device can't read the shader's records. None that is taken today is like that
+};
+
+func:shader_fault = PipelineFault(fixed uint32[]:words, DeviceCaps->:caps, int64:stage, bool:has_scalar) never fails {
+    SpirvReport:r = raw validate_spirv_module(words, caps.max_push_const_bytes);
+    if (r.err != SpirvValError.None) { pass PipelineFault.BadShader; }
+    if ((r.stages & stage) == 0i64) { pass PipelineFault.BadShader; }
+    if ((r.scalar_blocks) && (!has_scalar)) { pass PipelineFault.NoScalarLayout; }
+    pass PipelineFault.None;
+};
+
+// What is wrong with a pipeline, before the driver hears of it.
+pub func:graphics_fault = PipelineFault(GraphicsPipelineDesc->:p, DeviceCaps->:caps, bool:has_scalar) never fails {
+    PipelineFault:f = raw shader_fault(p.vertex[0i64...p.vertex.count], caps, IN_VERTEX, has_scalar);
+    if (f != PipelineFault.None) { pass f; }
+    f = raw shader_fault(p.fragment[0i64...p.fragment.count], caps, IN_FRAGMENT, has_scalar);
+    if (f != PipelineFault.None) { pass f; }
+    if ((p.layout == 0i64) || (p.color_count < 0i64) || (p.color_count > MOST_COLORS) || (p.blend < BLEND_NONE) || (p.blend > BLEND_CLEAR) || (p.compare < COMPARE_ALWAYS)
+        || (p.compare > COMPARE_GREATER_EQUAL) || (p.flags < 0i64) || (p.flags > 15i64) || (p.buffer_count < 0i64) || (p.buffer_count > MOST_VERTEX_BUFFERS) || (p.attribute_count < 0i64)
+        || (p.attribute_count > MOST_ATTRIBUTES)) { pass PipelineFault.BadState; }
+    if ((p.depth == 0i64) && ((p.color_count == 0i64) || (p.compare != COMPARE_ALWAYS) || ((p.flags & PIPE_DEPTH_WRITE) != 0i64))) { pass PipelineFault.BadState; }
+    if ((p.depth != 0i64) && (!(raw is_depth_format(p.depth)))) { pass PipelineFault.BadState; }
+    int64:i = 0i64;
+    while (i < p.color_count) decreases (p.color_count - i) {
+        if (((raw format_bytes(p.color[i])) == 0i64) || (raw is_depth_format(p.color[i]))) { pass PipelineFault.BadState; }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < p.buffer_count) decreases (p.buffer_count - i) { if ((p.buffers[i].stride < 0i64) || (p.buffers[i].stride > 2048i64)) { pass PipelineFault.BadState; } i = i + 1i64; }
+    int64:taken = 0i64;
+    i = 0i64;
+    while (i < p.attribute_count) decreases (p.attribute_count - i) {
+        VertexAttribute:a = p.attributes[i];
+        if ((a.location < 0i64) || (a.location > 15i64) || (a.from < 0i64) || (a.from >= p.buffer_count) || (a.offset < 0i64) || (a.offset > 2047i64)) { pass PipelineFault.BadState; }
+        if ((((taken >> a.location) & 1i64) != 0i64) || ((raw format_bytes(a.format)) == 0i64) || (raw is_depth_format(a.format))) { pass PipelineFault.BadState; }
+        taken = taken | (1i64 << a.location);
+        i = i + 1i64;
+    }
+    if (p.blend == BLEND_TWO_COLORS) {
+        if (p.color_count != 1i64) { pass PipelineFault.BadState; }
+        if (!caps.dual_src_blend) { pass PipelineFault.NotHere; }
+    }
+    if (((p.flags & PIPE_ROBUST) != 0i64) && (!caps.pipeline_robustness)) { pass PipelineFault.NotHere; }
+    pass PipelineFault.None;
+};
+pub func:compute_fault = PipelineFault(ComputePipelineDesc->:p, DeviceCaps->:caps, bool:has_scalar) never fails {
+    if (p.layout == 0i64) { pass PipelineFault.BadState; }
+    pass (raw shader_fault(p.shader[0i64...p.shader.count], caps, IN_COMPUTE, has_scalar));
+};
+
+// The commands for them, with their shaders at these places of the shared memory. `reply` gets how many nanoseconds it took.
+pub func:encode_graphics = NIL(CmdEncoder->:e, int64:pipeline, GraphicsPipelineDesc->:p, int64:vertex_at, int64:fragment_at, int64:reply) never fails {
+    if (!(raw begin_cmd(e, OP_CREATE_GRAPHICS, 18i64 + (2i64 * p.buffer_count) + (4i64 * p.attribute_count)))) { pass NIL; }
+    int64[18]:v = [pipeline, p.layout, vertex_at, 4i64 * p.vertex.count, fragment_at, 4i64 * p.fragment.count, p.flags, p.blend, p.compare, p.depth, p.color_count, p.color[0i64], p.color[1i64], p.color[2i64],
+                   p.color[3i64], p.buffer_count, p.attribute_count, reply];
+    int64:i = 0i64;
+    while (i < 18i64) decreases (18i64 - i) { drop put(e, v[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < p.buffer_count) decreases (p.buffer_count - i) { drop put(e, p.buffers[i].stride); drop put(e, is (p.buffers[i].per_instance) : 1i64 : 0i64); i = i + 1i64; }
+    i = 0i64;
+    while (i < p.attribute_count) decreases (p.attribute_count - i) {
+        VertexAttribute:a = p.attributes[i];
+        drop put(e, a.location);
+        drop put(e, a.from);
+        drop put(e, a.format);
+        drop put(e, a.offset);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+pub func:encode_compute = NIL(CmdEncoder->:e, int64:pipeline, ComputePipelineDesc->:p, int64:shader_at, int64:reply) never fails {
+    if (!(raw begin_cmd(e, OP_CREATE_COMPUTE, 5i64))) { pass NIL; }
+    int64[5]:v = [pipeline, p.layout, shader_at, 4i64 * p.shader.count, reply];
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) { drop put(e, v[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+// --- XXH64, by Yann Collet: the checksum of the file. Numbers from 2^63 on can only be written as what is left when all their bits are turned over.
+
+fixed uint64:P1 = ~7046029288634856824u64;
+fixed uint64:P2 = ~4417276706812531888u64;
+fixed uint64:P3 = 1609587929392839161u64;
+fixed uint64:P4 = ~8796714831421723036u64;
+fixed uint64:P5 = 2870177450012600261u64;
+
+func:rotl = uint64(uint64:v, uint64:n) pure never fails { pass ((v << n) | (v >> (64u64 - n))); };
+func:mix = uint64(uint64:acc, uint64:v) pure never fails { pass ((raw rotl(acc +% (v *% P2), 31u64)) *% P1); };
+func:join = uint64(uint64:h, uint64:acc) pure never fails { pass (((h ^ (raw mix(0u64, acc))) *% P1) +% P4); };
+func:get64 = uint64(fixed uint8[]:b, int64:at) never fails {
+    uint64:v = 0u64;
+    int64:i = 8i64;
+    while (i > 0i64) decreases i { i = i - 1i64; v = (v << 8u64) | (b[at + i] => uint64); }
+    pass v;
+};
+
+pub func:xxh64 = uint64(fixed uint8[]:b, uint64:seed) never fails {
+    int64:at = 0i64;
+    uint64:h = seed +% P5;
+    if (b.len >= 32i64) {
+        uint64:v1 = (seed +% P1) +% P2;
+        uint64:v2 = seed +% P2;
+        uint64:v3 = seed;
+        uint64:v4 = seed -% P1;
+        while (at + 32i64 <= b.len) decreases (b.len - at) {
+            v1 = raw mix(v1, raw get64(b, at));
+            v2 = raw mix(v2, raw get64(b, at + 8i64));
+            v3 = raw mix(v3, raw get64(b, at + 16i64));
+            v4 = raw mix(v4, raw get64(b, at + 24i64));
+            at = at + 32i64;
+        }
+        h = (((raw rotl(v1, 1u64)) +% (raw rotl(v2, 7u64))) +% (raw rotl(v3, 12u64))) +% (raw rotl(v4, 18u64));
+        h = raw join(raw join(raw join(raw join(h, v1), v2), v3), v4);
+    }
+    h = h +% (b.len =>! uint64);
+    while (at + 8i64 <= b.len) decreases (b.len - at) {
+        h = ((raw rotl(h ^ (raw mix(0u64, raw get64(b, at))), 27u64)) *% P1) +% P4;
+        at = at + 8i64;
+    }
+    if (at + 4i64 <= b.len) {
+        uint64:w = (((b[at + 3i64] => uint64) << 24u64) | ((b[at + 2i64] => uint64) << 16u64)) | (((b[at + 1i64] => uint64) << 8u64) | (b[at] => uint64));
+        h = ((raw rotl(h ^ (w *% P1), 23u64)) *% P2) +% P3;
+        at = at + 4i64;
+    }
+    while (at < b.len) decreases (b.len - at) {
+        h = (raw rotl(h ^ ((b[at] => uint64) *% P5), 11u64)) *% P1;
+        at = at + 1i64;
+    }
+    h = (h ^ (h >> 33u64)) *% P2;
+    h = (h ^ (h >> 29u64)) *% P3;
+    pass (h ^ (h >> 32u64));
+};
+
+// --- The file: "npkvk\\0" and a version, how many bytes the device's own data has, its checksum, and these
+
+pub fixed int64:MOST_CACHE_BYTES = 16777216i64;
+fixed int64:FILE_HEAD = 24i64;
+fixed uint64:FILE_MAGIC = 281936524963950u64;
+
+func:put64 = NIL(List<uint8>->:l, uint64:v) never fails {
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop list_push(l, ((v >> ((8i64 * i) =>! uint64)) & 255u64) =>! uint8); i = i + 1i64; }
+    pass NIL;
+};
+
+// Whether this is what vkGetPipelineCacheData gives on this device: a header of 32 bytes, version 1, and the numbers of the device in it.
+pub func:is_cache_of = bool(fixed uint8[]:data, DeviceCaps->:caps) never fails {
+    if ((data.len < 32i64) || (data.len > MOST_CACHE_BYTES)) { pass false; }
+    uint64:head = raw get64(data, 0i64);
+    uint64:who = raw get64(data, 8i64);
+    if ((head != 4294967328u64) || (who != ((((caps.device =>! uint64) & 4294967295u64) << 32u64) | ((caps.vendor =>! uint64) & 4294967295u64)))) { pass false; }
+    int64:i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) { if (data[16i64 + i] != caps.cache_uuid[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+
+pub func:serialize_pipeline_cache_blob = List<uint8>(fixed uint8[]:data) never fails {
+    List<uint8>:out = raw list_init::<uint8>(FILE_HEAD + data.len);
+    drop put64(@out, FILE_MAGIC);
+    drop put64(@out, data.len =>! uint64);
+    drop put64(@out, raw xxh64(data, 0u64));
+    int64:i = 0i64;
+    while (i < data.len) decreases (data.len - i) { drop list_push(@out, data[i]); i = i + 1i64; }
+    pass (move(out));
+};
+// Where the data begins in a file that is whole and of this device, or -1.
+pub func:cache_data_at = int64(fixed uint8[]:file, DeviceCaps->:caps) never fails {
+    if ((file.len < FILE_HEAD) || (file.len > FILE_HEAD + MOST_CACHE_BYTES)) { pass -1i64; }
+    if (((raw get64(file, 0i64)) != FILE_MAGIC) || ((raw get64(file, 8i64)) != ((file.len - FILE_HEAD) =>! uint64))) { pass -1i64; }
+    fixed uint8[]:data = file[FILE_HEAD...file.len];
+    if ((raw get64(file, 16i64)) != (raw xxh64(data, 0u64))) { pass -1i64; }
+    pass (is (raw is_cache_of(data, caps)) : FILE_HEAD : -1i64);
+};
+
+// --- Where it is: <folder>/npkvulkan/<vendor>-<device>-<the device's own number for its caches>.bin
+
+fixed int64:SYS_GETPID = 39i64;
+fixed int64:SYS_RENAME = 82i64;
+fixed int64:SYS_MKDIR = 83i64;
+fixed int64:SYS_UNLINK = 87i64;
+fixed int64:ONLY_FOR_ME = 448i64;               // 0700
+
+func:hex = string(fixed uint8[]:b) never fails {
+    buffer:t = buffer_new(2i64 * b.len);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:h = b[i] >> 4u8;
+        uint8:l = b[i] & 15u8;
+        t[2i64 * i] = h + (is (h > 9u8) : 87u8 : 48u8);
+        t[(2i64 * i) + 1i64] = l + (is (l > 9u8) : 87u8 : 48u8);
+        i = i + 1i64;
+    }
+    pass string_concat(string_from_bytes(t.ptr, t.len), "");
+};
+pub func:cache_file_path = string(string:folder, DeviceCaps->:caps) never fails {
+    string:uuid = raw hex(caps.cache_uuid[0i64...16i64]);
+    pass `&{folder}/npkvulkan/&{caps.vendor}-&{caps.device}-&{uuid}.bin`;
+};
+
+func:read_whole = string(string:path) {
+    cstring:name = relay to_cstring(path);
+    pass (relay read_file(name));
+};
+// What an earlier run has left for this device, or nothing: a file that is damaged or of another device is as good as none.
+pub func:load_pipeline_cache_file = List<uint8>(string:folder, DeviceCaps->:caps) never fails {
+    List<uint8>:out = raw list_init::<uint8>(16i64);
+    string:path = raw cache_file_path(folder, caps);
+    Result<string>:r = read_whole(path);
+    if (r.is_error) { pass (move(out)); }
+    string:t = move(r) ?| "";
+    fixed uint8[]:file = string_bytes(t);
+    int64:at = raw cache_data_at(file, caps);
+    if (at < 0i64) { pass (move(out)); }
+    drop list_reserve(@out, file.len - at);
+    while (at < file.len) decreases (file.len - at) { drop list_push(@out, file[at]); at = at + 1i64; }
+    pass (move(out));
+};
+
+func:make_folder = NIL(string:path) {
+    cstring:name = relay to_cstring(path);
+    Result<int64>:r = sys(SYS_MKDIR, name.ptr, ONLY_FOR_ME);
+    if (r.is_error) { }                 // most of the time it is there already
+    pass NIL;
+};
+func:replace_file = NIL(string:path, string:other, string:bytes) {
+    cstring:name = relay to_cstring(path);
+    cstring:first = relay to_cstring(other);
+    Result<NIL>:w = write_file(first, bytes);
+    Result<int64>:r = sys(SYS_RENAME, first.ptr, name.ptr);
+    if ((w.is_error) || (r.is_error)) {
+        Result<int64>:u = sys(SYS_UNLINK, first.ptr);
+        if (u.is_error) { }
+        fail EVkFailed;
+    }
+    pass NIL;
+};
+// First under another name, and then in the place of the old one, which is whole until then. False when the folder can't be written to; that costs nothing but time at the next start.
+pub func:store_pipeline_cache_file = bool(string:folder, DeviceCaps->:caps, fixed uint8[]:data) never fails {
+    if (!(raw is_cache_of(data, caps))) { pass false; }
+    string:path = raw cache_file_path(folder, caps);
+    int64:me = sys(SYS_GETPID) ?| 0i64;
+    Result<NIL>:a = make_folder(folder);
+    if (a.is_error) { pass false; }
+    a = make_folder(`&{folder}/npkvulkan`);
+    if (a.is_error) { pass false; }
+    List<uint8>:file = raw serialize_pipeline_cache_blob(data);
+    uint8[]:all = file[0i64...file.count];
+    Result<NIL>:r = replace_file(path, `&{path}.&{me}`, string_from_bytes(all.ptr, all.len));
+    pass (!r.is_error);
+};
+
+// --- Those that there are
+
+#[derive(Copy)]
+pub struct:PipelineRecord = { int64:pipeline; int64:layout; bool:compute; int64:nanoseconds; };         // that it took to make it
+pub struct:PipelineRegistry = { List<PipelineRecord>:made; bool:in_frame; };                             // none is made in the middle of a frame: that would take too long
+
+pub func:pipeline_registry = PipelineRegistry() never fails { pass PipelineRegistry{ made: raw list_init::<PipelineRecord>(32i64), in_frame: false }; };
+pub func:pipeline_made = NIL(PipelineRegistry->:r, PipelineRecord:p) never fails { drop list_push(@r.made, p); pass NIL; };
+pub func:pipeline_gone = bool(PipelineRegistry->:r, int64:pipeline) never fails {
+    int64:i = 0i64;
+    while (i < r.made.count) decreases (r.made.count - i) {
+        if (r.made[i].pipeline == pipeline) { discard(raw list_swap_remove(@r.made, i)); pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};

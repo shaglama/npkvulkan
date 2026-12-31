@@ -142,3 +142,38 @@ pub func:use_resource = Sync2Barrier(ResourceStateTable->:t, int32:slot, uint32:
     if (p < 0i64) { pass Sync2Barrier{ needed: false, before_stages: 0i64, before_access: 0i64, after_stages: 0i64, after_access: 0i64, before_layout: 0i64, after_layout: 0i64 }; }
     pass (raw synth_sync2_barrier(@t.states[p], stages, access, layout, forget));
 };
+
+// --- Images that share memory
+
+#[derive(Copy)]
+pub struct:Scope = { int64:stages; int64:access; };
+
+// What still has to do with this image, all of its levels: whoever uses its memory for something else has to be behind that. It will be, by a barrier for all memory that ends at the stages `after`; what
+// is in the image is forgotten. `whole` says that all of its memory is taken. If not, whoever takes the rest has to be behind that barrier, too.
+pub func:give_up_memory = Scope(ResourceStateTable->:t, int32:slot, uint32:gen, int64:after, bool:whole) never fails {
+    Scope:all = Scope{ stages: 0i64, access: 0i64 };
+    int64:level = 0i64;
+    while (level < TRACKED_LEVELS) decreases (TRACKED_LEVELS - level) {
+        int64:p = raw state_place(t, slot, gen, level);
+        if (p >= 0i64) {
+            UseState:s = t.states[p];
+            all.stages = all.stages | s.write_stages | s.read_stages;
+            all.access = all.access | s.write_access;
+            UseState:none = NEVER_USED;
+            if ((!whole) && ((s.write_stages | s.read_stages) != 0i64)) { none.write_stages = after; }
+            t.states[p] = none;
+        }
+        level = level + 1i64;
+    }
+    pass all;
+};
+// A barrier for all memory has been put before these stages, which are the first to use the image: what they still need is only its layout.
+pub func:begin_behind = NIL(ResourceStateTable->:t, int32:slot, uint32:gen, int64:stages) never fails {
+    int64:level = 0i64;
+    while (level < TRACKED_LEVELS) decreases (TRACKED_LEVELS - level) {
+        int64:p = raw state_place(t, slot, gen, level);
+        if (p >= 0i64) { t.states[p] = raw handed_over(stages, LAYOUT_UNDEFINED); }
+        level = level + 1i64;
+    }
+    pass NIL;
+};

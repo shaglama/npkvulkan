@@ -53,6 +53,9 @@ step "the blueprint and the code agree" python3 -B tests/check_npkvulkan_plan.py
 step "WP-08 places in GPU memory (AT-VK-08 to 10)" python3 -B tests/wp08_memory.py
 step "WP-11, WP-12, WP-14 SPIR-V, next to spirv-val (AT-VK-11 to 13)" python3 -B tests/wp12_spirv.py
 step "WP-01, WP-02, WP-15, WP-18 handles, barriers and commands (AT-VK-02, 06, 14, 16)" python3 -B tests/wp15_frames.py
+step "WP-09, WP-10, WP-20 uploads and the table of images (AT-VK-10, 18)" python3 -B tests/wp09_upload.py
+step "WP-16, WP-17 frames as graphs of passes (AT-VK-14, 15)" python3 -B tests/wp16_graph.py
+step "WP-19 pipelines and the file with what is compiled (AT-VK-17)" python3 -B tests/wp19_pipelines.py
 step "WP-04, WP-05 the driver on lavapipe, under the validation layer (AT-VK-02, 04 to 06)" python3 -B tests/wp05_driver.py
 step "WP-06, WP-07, WP-28 the driver from Nitpick's side, and its failures (AT-VK-02, 05, 07, 24)" python3 -B tests/wp06_bridge.py
 

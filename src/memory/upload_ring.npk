@@ -1,0 +1,135 @@
+mod:upload_ring;
+
+// Bytes on their way to the GPU: through the memory that is shared with the driver into a buffer that the driver has mapped, and from there the GPU takes them, or reads them in place. That buffer is
+// a ring: pieces are taken from it one behind the other, and those of a frame are free again when the GPU is done with that frame.
+use "../bridge/driver_supervisor.npk".{DriverSupervisor};
+use "../bridge/shm_arena.npk".{alloc_ring_batch_slice, put_shared, staging_left};
+use "../contracts/types_limits.npk".{IMAGE_HOST_COPY};
+use "../encode/cmd_stream.npk".{CmdEncoder, cmd_stage};
+
+fixed int64:MOST_MARKS = 16i64;
+pub fixed int64:MOST_RING_BYTES = 1073741824i64;
+
+#[derive(Copy)]
+struct:RingMark = { int64:at; int64:value; };
+
+// Places are counted on and on: the one of a byte in the buffer is what is left of it when it is divided by the size.
+pub struct:FrameUploadRing = {
+    int64:size;
+    int64:head;                 // where the next piece can begin
+    int64:tail;                 // where the oldest begins that the GPU may still need
+    int64:marked;               // up to here all belongs to a frame
+    int64:marks;
+    int64:first;
+    RingMark[16]:mark;          // where frames end, the oldest at `first`
+};
+
+// `size` is made a multiple of 256, so that a piece that begins the ring anew is aligned to everything.
+pub func:upload_ring = FrameUploadRing(int64:size) never fails {
+    int64:s = is (size < 256i64) : 256i64 : (is (size > MOST_RING_BYTES) : MOST_RING_BYTES : size);
+    pass FrameUploadRing{ size: s & -256i64, head: 0i64, tail: 0i64, marked: 0i64, marks: 0i64, first: 0i64, mark: [] };
+};
+
+// A piece of the ring, at a multiple of `align`, a power of two up to 256. -1 when so much isn't free now.
+pub func:ring_take = int64(FrameUploadRing->:r, int64:bytes, int64:align) never fails {
+    if ((bytes < 0i64) || (bytes > r.size) || (align < 1i64) || (align > 256i64) || (r.size <= 0i64)) { pass -1i64; }
+    if ((r.head == r.tail) && (r.marks == 0i64)) { r.head = 0i64; r.tail = 0i64; r.marked = 0i64; }           // an empty ring is all in one part
+    int64:at = (r.head + align - 1i64) & ~(align - 1i64);
+    int64:place = at % r.size;
+    if (place + bytes > r.size) { at = at + (r.size - place); place = 0i64; }           // a piece is never in two parts
+    if (at + bytes - r.tail > r.size) { pass -1i64; }
+    r.head = at + bytes;
+    pass place;
+};
+// The most that one piece can have now, whatever it is aligned to.
+pub func:ring_room = int64(FrameUploadRing->:r) never fails {
+    if ((r.head == r.tail) && (r.marks == 0i64)) { pass r.size; }
+    int64:left = r.size - (r.head - r.tail);
+    int64:behind = r.size - (r.head % r.size);
+    int64:one = is (behind >= left) : left : (is (left - behind > behind) : left - behind : behind);
+    pass (is (one > 256i64) : one - 256i64 : 0i64);
+};
+
+// All pieces since the last frame belong to the one that reaches this value of the timeline.
+pub func:ring_submitted = NIL(FrameUploadRing->:r, int64:value) never fails {
+    if (r.head == r.marked) { pass NIL; }
+    if (r.marks >= MOST_MARKS) {
+        // So many frames are never on their way; should they be, two are taken for one
+        int64:last = (r.first + MOST_MARKS - 1i64) & (MOST_MARKS - 1i64);
+        r.mark[last] = RingMark{ at: r.head, value: value };
+    }
+    else {
+        r.mark[(r.first + r.marks) & (MOST_MARKS - 1i64)] = RingMark{ at: r.head, value: value };
+        r.marks = r.marks + 1i64;
+    }
+    r.marked = r.head;
+    pass NIL;
+};
+
+// The GPU is done with everything up to this value.
+pub func:ring_completed = NIL(FrameUploadRing->:r, int64:value) never fails {
+    int64:left = r.marks;
+    while ((left > 0i64) && (r.mark[r.first & (MOST_MARKS - 1i64)].value <= value)) decreases left {
+        r.tail = r.mark[r.first & (MOST_MARKS - 1i64)].at;
+        r.first = (r.first + 1i64) & (MOST_MARKS - 1i64);
+        r.marks = r.marks - 1i64;
+        left = left - 1i64;
+    }
+    pass NIL;
+};
+// The value that has to be reached before anything more is free, or 0 when all is free that ever will be.
+pub func:ring_waits_for = int64(FrameUploadRing->:r) never fails { pass (is (r.marks > 0i64) : r.mark[r.first & (MOST_MARKS - 1i64)].value : 0i64); };
+
+// --- How pixels get into an image
+
+#[derive(Copy)]
+pub enum:UploadWay = { ByCpu; ByGpu; };
+
+// The driver copies them itself where the device can do that with this image, and no frame that is on its way looks at it; else the GPU does it, in the next frame.
+pub func:upload_way = UploadWay(bool:device_can, int64:usage, bool:busy) pure never fails {
+    pass (is (device_can && ((usage & IMAGE_HOST_COPY) != 0i64) && (!busy)) : UploadWay.ByCpu : UploadWay.ByGpu);
+};
+
+// How many of these rows go into one piece of `room` bytes.
+pub func:band_rows = int64(int64:row_bytes, int64:rows, int64:room) pure never fails {
+    if ((row_bytes <= 0i64) || (rows <= 0i64) || (room < row_bytes)) { pass 0i64; }
+    int64:n = room / row_bytes;
+    pass (is (n < rows) : n : rows);
+};
+
+// --- Staging: into the shared memory, and with the next call into the ring
+
+pub fixed int64:NO_RING_ROOM = -1i64;                   // the GPU has to be done with a frame first
+pub fixed int64:NO_SHARED_ROOM = -2i64;                 // what is staged already has to go to the driver first
+
+// Bytes for the GPU to read in place. Where they are in the ring, or why they are not there. `e` gets the command for the driver.
+pub func:stage_bytes = int64(DriverSupervisor->:d, FrameUploadRing->:r, CmdEncoder->:e, int64:ring_buffer, fixed uint8[]:bytes, int64:align) never fails {
+    if ((raw staging_left(@d.slab)) < bytes.len + 8i64) { pass NO_SHARED_ROOM; }
+    int64:place = raw ring_take(r, bytes.len, align);
+    if (place < 0i64) { pass NO_RING_ROOM; }
+    if (bytes.len == 0i64) { pass place; }
+    int64:here = raw alloc_ring_batch_slice(@d.slab, bytes.len, 8i64);
+    if (!(raw put_shared(@d.bridge, here, bytes))) { pass NO_SHARED_ROOM; }
+    drop cmd_stage(e, here, bytes.len, ring_buffer, place);
+    pass place;
+};
+
+// Rows of pixels, one directly behind the other, however far apart they are in `bytes`. As many as there is room for: `rows` can be fewer than were asked for, and 0 with a reason in `place`.
+#[derive(Copy)]
+pub struct:StagedRows = { int64:place; int64:rows; };
+pub func:stage_image_rect = StagedRows(DriverSupervisor->:d, FrameUploadRing->:r, CmdEncoder->:e, int64:ring_buffer, fixed uint8[]:bytes, int64:stride, int64:row_bytes, int64:rows) never fails {
+    int64:shared = raw band_rows(row_bytes, rows, (raw staging_left(@d.slab)) - 8i64);
+    if (shared == 0i64) { pass StagedRows{ place: NO_SHARED_ROOM, rows: 0i64 }; }
+    int64:n = raw band_rows(row_bytes, shared, raw ring_room(r));
+    if (n == 0i64) { pass StagedRows{ place: NO_RING_ROOM, rows: 0i64 }; }
+    int64:place = raw ring_take(r, n * row_bytes, 16i64);               // of the largest pixels
+    int64:here = raw alloc_ring_batch_slice(@d.slab, n * row_bytes, 8i64);
+    if ((place < 0i64) || (here < 0i64)) { pass StagedRows{ place: NO_RING_ROOM, rows: 0i64 }; }
+    if (stride == row_bytes) { discard(raw put_shared(@d.bridge, here, bytes[0i64...(n * row_bytes)])); }
+    else {
+        int64:y = 0i64;
+        while (y < n) decreases (n - y) { discard(raw put_shared(@d.bridge, here + (y * row_bytes), bytes[(y * stride)...((y * stride) + row_bytes)])); y = y + 1i64; }
+    }
+    drop cmd_stage(e, here, n * row_bytes, ring_buffer, place);
+    pass StagedRows{ place: place, rows: n };
+};

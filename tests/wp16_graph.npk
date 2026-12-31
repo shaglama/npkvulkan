@@ -1,0 +1,182 @@
+mod:wp16_graph;
+
+use "../src/contracts/handles.npk".*;
+use "../src/contracts/wire_opcodes.npk".*;
+use "../src/encode/cmd_stream.npk".*;
+use "../src/sync_graph/hazard_tracker.npk".*;
+use "../src/sync_graph/render_graph.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:number_of = int64(GraphFault:f) pure never fails {
+    pick (f) {
+        (GraphFault.None) { pass 0i64; }, (GraphFault.OutsidePass) { pass 1i64; }, (GraphFault.TwoLayouts) { pass 2i64; }, (GraphFault.Unwritten) { pass 3i64; }, (GraphFault.BadCommands) { pass 4i64; },
+        (GraphFault.BadThing) { pass 5i64; }, (GraphFault.TooMuch) { pass 6i64; }
+    }
+};
+
+// All that a program has that draws with graphs, without a driver: handles are given out for images as they come.
+struct:World = { RenderGraph:g; TransientPool:pool; ResourceStateTable:states; CmdEncoder:out; HandleTable:handles; List<int64>:needs; int64:made; };
+
+// Two images of a frame at the same time never have a common byte, and each lies in the memory and is aligned.
+func:places_are_good = bool(RenderGraph->:g, int64:most) never fails {
+    int64:i = 0i64;
+    while (i < g.transients.count) decreases (g.transients.count - i) {
+        TransientImage:a = g.transients[i];
+        if (a.first >= 0i64) {
+            if ((a.offset < 0i64) || (a.offset + a.bytes > most) || (a.offset % a.align != 0i64)) { pass false; }
+            int64:k = i + 1i64;
+            while (k < g.transients.count) decreases (g.transients.count - k) {
+                TransientImage:b = g.transients[k];
+                if ((b.first >= 0i64) && (a.first <= b.last) && (b.first <= a.last) && (a.offset < b.offset + b.bytes) && (b.offset < a.offset + a.bytes)) { pass false; }
+                k = k + 1i64;
+            }
+        }
+        i = i + 1i64;
+    }
+    pass true;
+};
+
+// What the context does with a graph that is complete.
+func:finish = NIL(World->:w, Out->:o) never fails {
+    w.pool.frame = w.pool.frame + 1i64;
+    bool:good = raw compile_render_graph(@w.g);
+    int64:most = 0i64;
+    if (good) {
+        int64:i = 0i64;
+        while (i < w.g.transients.count) decreases (w.g.transients.count - i) { w.g.transients[i].bytes = w.needs[2i64 * i]; w.g.transients[i].align = w.needs[(2i64 * i) + 1i64]; i = i + 1i64; }
+        most = raw place_transients(@w.g);
+        if (!(raw places_are_good(@w.g, most))) { most = -1i64; }
+        i = 0i64;
+        while (i < w.g.transients.count) decreases (w.g.transients.count - i) {
+            TransientImage:t = w.g.transients[i];
+            if (t.first >= 0i64) {
+                int64:h = raw pooled_at(@w.pool, t.desc, t.offset);
+                if (h == 0i64) {
+                    GpuHandle:n = raw new_handle(@w.handles, HandleKind.Image);
+                    h = raw pack_handle(n.slot, n.gen);
+                    drop track(@w.states, n.slot, n.gen, 1i64);
+                    drop pool_image(@w.pool, PooledImage{ desc: t.desc, bytes: t.bytes, align: t.align, type_bits: 1i64, offset: t.offset, handle: h, frame: 0i64 });
+                    w.made = w.made + 1i64;
+                }
+                w.g.transients[i].handle = h;
+            }
+            i = i + 1i64;
+        }
+        drop reset_encoder(@w.out);
+        good = raw encode_render_graph(@w.g, @w.pool, @w.states, @w.out);
+    }
+    // The answer: whether it is good, passes left out, bytes for the images, images made until now; for each image its place, size and handle; the commands
+    drop put64(o, raw number_of(w.g.fault));
+    drop put64(o, w.g.culled);
+    drop put64(o, most);
+    drop put64(o, w.made);
+    int64:n = is (good) : w.g.transients.count : 0i64;
+    drop put64(o, n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        TransientImage:t = w.g.transients[i];
+        drop put64(o, t.first);
+        drop put64(o, t.offset);
+        drop put64(o, t.bytes);
+        drop put64(o, t.handle);
+        i = i + 1i64;
+    }
+    n = is (good) : w.out.words.count : 0i64;
+    drop put64(o, n);
+    i = 0i64;
+    while (i < n) decreases (n - i) { drop put64(o, w.out.words[i]); i = i + 1i64; }
+    drop reset_graph(@w.g);
+    drop list_clear(@w.needs);
+    pass NIL;
+};
+
+// Steps, each a number, how many fields it has, and these: 1 an image of the frame (format, width, height, usage, bytes, alignment), 2 a pass that draws (whether it covers all, a depth image and what to
+// do with it, then for each colour an image and what to do with it), 3 one that computes, 4 one that copies, 5 a use (thing, whether an image, level, stages, accesses, layout, whether what is there is
+// forgotten), 6 the pass ends, 7 how an image is left (image, stages, accesses, layout), 8 a mark in the commands, 9 the frame is complete, 10 something from outside that is tracked (handle, levels),
+// 11 images are pushed (type, thing), 12 a pipeline, 13 an image is copied (from, to), 14 images that no frame of the last ones needed go.
+func:step = NIL(World->:w, Out->:o, int64:what, fixed int64[]:f) never fails {
+    pick (what) {
+        (1i64) {
+            discard(raw transient_image(@w.g, TransientDesc{ format: f[0i64], second_format: 0i64, width: f[1i64], height: f[2i64], usage: f[3i64] }));
+            drop list_push(@w.needs, f[4i64]);
+            drop list_push(@w.needs, f[5i64]);
+        },
+        (2i64) {
+            ColorTarget[4]:c = [];
+            int64:n = (f.len - 3i64) >> 1i64;
+            int64:i = 0i64;
+            while ((i < n) && (i < 4i64)) decreases (4i64 - i) { c[i] = ColorTarget{ image: f[3i64 + (2i64 * i)], what: f[4i64 + (2i64 * i)], clear: [] }; i = i + 1i64; }
+            drop add_graphics_pass(@w.g, 0i64, 0i64, 64i64, 64i64, c[0i64...i], DepthTarget{ image: f[1i64], what: f[2i64], clear: 0u32 }, f[0i64] != 0i64);
+        },
+        (3i64) { drop add_compute_pass(@w.g); },
+        (4i64) { drop add_transfer_pass(@w.g); },
+        (5i64) { drop pass_uses(@w.g, GraphUse{ thing: f[0i64], is_image: f[1i64] != 0i64, level: f[2i64], stages: f[3i64], access: f[4i64], layout: f[5i64], forget: f[6i64] != 0i64 }); },
+        (6i64) { drop end_pass(@w.g); },
+        (7i64) { drop leave_image(@w.g, f[0i64], f[1i64], f[2i64], f[3i64]); },
+        (8i64) { drop cmd_timestamp(@w.g.commands, f[0i64]); },
+        (9i64) { drop finish(w, o); },
+        (10i64) { GpuHandle:h = raw unpack_handle(f[0i64]); drop track(@w.states, h.slot, h.gen, f[1i64]); },
+        (11i64) {
+            PushedDescriptor[2]:d = [PushedDescriptor{ binding: 0i64, type: TYPE_STORAGE, thing: 77i64, offset: 0i64, bytes: 4i64, sampler: 0i64 },
+                                     PushedDescriptor{ binding: 1i64, type: f[0i64], thing: f[1i64], offset: 0i64, bytes: 0i64, sampler: 5i64 }];
+            drop graph_push_descriptors(@w.g, d[0i64...2i64]);
+        },
+        (12i64) { drop cmd_bind_pipeline(@w.g.commands, f[0i64]); },
+        (13i64) { drop graph_copy_image(@w.g, f[0i64], 0i64, 0i64, f[1i64], ImagePart{ level: 0i64, x: 0i64, y: 0i64, width: 8i64, height: 8i64 }); },
+        (*) { int64:gone = 0i64; while ((raw pool_unused(@w.pool, f[0i64])) != 0i64) unbounded { gone = gone + 1i64; } drop put64(o, gone); }
+    }
+    pass NIL;
+};
+
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) unbounded {
+        Case:c = raw case_at(b, at);
+        Out:o = raw out_make();
+        HandleTable:t = raw handle_table(5u32);
+        int64:i = 0i64;
+        while (i < 100i64) decreases (100i64 - i) { discard(raw new_handle(@t, HandleKind.Buffer)); i = i + 1i64; }         // those from outside
+        World:w = World{ g: raw render_graph(), pool: raw transient_pool(), states: raw state_table(), out: raw cmd_encoder(), handles: move(t), needs: raw list_init::<int64>(16i64), made: 0i64 };
+        int64:p = c.from;
+        while (p + 16i64 <= c.to) decreases (c.to - p) {
+            int64[16]:f = [];
+            int64:n = raw get64(b, p + 8i64);
+            i = 0i64;
+            while ((i < n) && (i < 16i64)) decreases (16i64 - i) { f[i] = raw get64(b, p + 16i64 + (8i64 * i)); i = i + 1i64; }
+            drop step(@w, @o, raw get64(b, p), f[0i64...i]);
+            p = p + 16i64 + (8i64 * n);
+        }
+        drop answer(w.made, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

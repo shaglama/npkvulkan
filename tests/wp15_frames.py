@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from suite import ROOT, Program, spread
+from sync_rules import Memory
 
 program = Program(Path(__file__).with_suffix(".npk"))
 words = lambda data: struct.unpack(f"<{len(data) // 8}q", data)
@@ -122,49 +123,6 @@ BUFFER_USES = [(S["VERTEX"], A["STORAGE_READ"]), (S["FRAGMENT"], A["STORAGE_READ
 IMAGE_USES = [(S["FRAGMENT"], A["SAMPLED_READ"], L["READ_ONLY"]), (S["VERTEX"], A["SAMPLED_READ"], L["READ_ONLY"]), (S["COMPUTE"], A["SAMPLED_READ"], L["READ_ONLY"]), (S["COPY"], A["COPY_WRITE"], L["COPY_TO"]),
               (S["COPY"], A["COPY_READ"], L["COPY_FROM"]), (S["COLOR"], A["COLOR_READ"] | A["COLOR_WRITE"], L["ATTACHMENT"]), (S["EARLY_DEPTH"] | S["LATE_DEPTH"], A["DEPTH_READ"] | A["DEPTH_WRITE"], L["ATTACHMENT"]),
               (S["COMPUTE"], A["STORAGE_WRITE"], L["GENERAL"]), (S["COMPUTE"], A["STORAGE_READ"], L["GENERAL"]), (S["NONE"], A["NONE"], L["PRESENT"])]
-bits = lambda v: [1 << i for i in range(64) if v >> i & 1]
-
-
-class Memory:
-    """One thing by the rules of synchronisation: what a stage did is over for another one when barriers lead from the one to the other, and can be seen when it had reached memory on that way"""
-
-    def __init__(self):
-        self.before = []                # what was done: whether it wrote, its stage and accesses, the stages for which it is over, whether it is in memory, and who sees it
-
-    def barrier(self, b: tuple, turns: bool) -> None:
-        stages, access, to, to_access = b
-        for d in self.before:
-            if stages & (d["stage"] | d["over"]):
-                if d["writes"] & ~access == 0 or d["there"]:
-                    d["there"] = True
-                    d["seen"] |= {(s, a) for s in bits(to) for a in bits(to_access)}
-                d["over"] |= to
-            elif turns:
-                assert False, "the layout changes while somebody still uses it"
-        if turns:
-            assert all(d["there"] for d in self.before if d["writes"]), "the layout changes before a write is in memory"
-            self.before = [dict(writes=1, stage=0, over=to, there=True, seen={(s, a) for s in bits(to) for a in bits(to_access)})]
-
-    def wants(self, stages: int, access: int) -> bool:
-        """Whether something is missing for this use"""
-        writes = access & types["ALL_WRITES"]
-        for d in self.before:
-            if d["writes"] or writes:
-                if any(not d["over"] & s for s in bits(stages)):
-                    return True
-                if d["writes"] and not writes and any((s, a) not in d["seen"] for s in bits(stages) for a in bits(access)):
-                    return True
-                if d["writes"] and not d["there"]:
-                    return True
-        return False
-
-    def use(self, stages: int, access: int) -> None:
-        writes = access & types["ALL_WRITES"]
-        if writes:
-            self.before = []
-        self.before += [dict(writes=writes, stage=s, over=0, there=not writes, seen=set()) for s in bits(stages)]
-
-
 def barriers(seed: int) -> tuple[int, int]:
     rng = random.Random(100 + seed)
     image = rng.random() < 0.6
@@ -175,7 +133,7 @@ def barriers(seed: int) -> tuple[int, int]:
     steps = [v for u, f in zip(uses, forget) for v in ((*u, f), *([(S["COLOR"], 0, u[2], 2)] if u[2] == L["PRESENT"] else []))]
     [(other, beyond, _, _, data)] = program.batch([], [(2, b"".join(struct.pack("<4q", *s) for s in steps))], both=seed % 10 == 0)
     assert other == beyond == 1
-    memory, layout, needed = Memory(), L["UNDEFINED"], 0
+    memory, layout, needed = Memory(types["ALL_WRITES"]), L["UNDEFINED"], 0
     for i, ((stages, access, want), f, (is_needed, *b, old, new)) in enumerate(zip(uses, forget, zip(*[iter(words(data))] * 7), strict=True)):
         where = seed, i, uses[max(i - 4, 0):i + 1]
         turns = want != layout
