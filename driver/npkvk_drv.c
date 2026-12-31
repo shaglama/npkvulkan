@@ -2,6 +2,7 @@
 #include <npkdrv.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <sys/resource.h>
 #include <time.h>
 #include "npkvk_drv.h"
 
@@ -213,6 +214,16 @@ int send_descriptor(int file) {
     return sendmsg(NPKDRV_CTRL_FD, &message, MSG_NOSIGNAL) == 1 ? 0 : -1;
 }
 
+/* A dump of all memory of a driver that crashes can take a second or more, and only then does the other side hear of the
+ * end and can go on without it. So there is none, unless NPKVK_CORE=1 asks for it. A limit of 1 byte is what also keeps
+ * the kernel from giving dumps to a program (core(5)). */
+static void allow_core(bool yes) {
+    struct rlimit l;
+    if (getrlimit(RLIMIT_CORE, &l)) return;
+    l.rlim_cur = yes || l.rlim_max < 1 ? l.rlim_max : 1;
+    if (setrlimit(RLIMIT_CORE, &l)) fprintf(stderr, "npkvk: core dumps stay as they are\n");
+}
+
 /* --- The environment, which the bridge starts a driver without */
 
 static const char *const FROM_HOST[] = {
@@ -249,8 +260,9 @@ static bool take_environment(const char *block, size_t bytes) {
             if (strlen(value) >= sizeof library) return refuse("a path that is too long");
             strcpy(library, value);
         } else if (IS("NPKVK_GEN_SEED") || IS("NPKVK_DISPLAY_DEV") || IS("NPKVK_X11_VISUAL") ||
-                   IS("NPKVK_GPU_WAIT_MS")) {
+                   IS("NPKVK_GPU_WAIT_MS") || IS("NPKVK_CORE")) {
             if (!number(value, &v)) return refuse("%.*s is no number", (int)name, one);
+            if (IS("NPKVK_CORE")) allow_core(v);
             if (IS("NPKVK_GEN_SEED")) drv.seed = (uint32_t)v;
             if (IS("NPKVK_DISPLAY_DEV")) drv.display_dev = v;
             if (IS("NPKVK_X11_VISUAL")) drv.x11_visual = (uint32_t)v;
@@ -440,6 +452,7 @@ static bool handle_request(const npkdrv *d, const npkdrv_desc *r, int64_t *resul
 
 int main(void) {
     npkdrv *d = &bridge;
+    allow_core(false);
     if (npkdrv_init(d, npkdrv_iface_hash(INTERFACE))) return 2;
     if (d->bulk_offset > d->shm_size || d->shm_size - d->bulk_offset < NPKVK_SHM_BYTES || d->bulk_offset % 8) {
         fprintf(stderr, "npkvk: the shared memory is too small\n");

@@ -104,6 +104,7 @@ What to know before relying on it:
 - **Numbers of floating point are given by their bits**: the library itself has none.
 - **An image of a pool** that others show goes through `vk_begin_frame`, `vk_submit_and_present`, your `wl_surface.commit` or page flip, `vk_pool_submitted`, and, when the other side is done, `vk_pool_released`.
   `vk_pool_image` gives its file and layout, from which its buffer is made once.
+- **A driver that crashes leaves no core dump**: writing one takes a second or more, and only then would the program hear of it. `NPKVK_CORE=1` in `VkInitDesc.env` allows them.
 - **Destroy a surface before its window**: when `vk_surface_destroy` has returned, the driver has let go of it.
 - **One task uses a context.** The bridge to the driver takes one call at a time.
 

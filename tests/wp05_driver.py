@@ -5,6 +5,7 @@ Vulkan to be built; it draws, computes and copies what is asked for, as Vulkan 1
 import hashlib
 from pathlib import Path
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -431,6 +432,9 @@ for env, why in [({"NPKVK_LIBVULKAN": "/nowhere/libvulkan.so.1"}, "no Vulkan"), 
     assert failure(none.started) == (0, "UNSUPPORTED") and why in none.said(), none.said()
     assert none.close()[0] == 0
 seeded = Driver(path, environment(False, NPKVK_GEN_SEED="7"))
+# A driver that crashes is gone at once, instead of after its memory has been written down somewhere
+core = lambda d: re.search(r"Max core file size +(\S+)", Path(f"/proc/{d.process.pid}/limits").read_text())[1]
+assert core(seeded) in "01"
 try:
     seeded.batch(cmd("CREATE_SAMPLER", handle(1, 6), 0, 0, 0))
     raise AssertionError("a generation from before was taken")
