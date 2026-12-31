@@ -1,0 +1,118 @@
+mod:handles;
+
+// Names for things that the driver has. A handle is a place in a table of 65,536 and how often that place has been given away: one that is gone is never mistaken for a newer one. The same table
+// is on both sides of the wire; this one says what may be used, and when a place is free again: not before the GPU is done with what was there.
+
+#[derive(Copy)]
+pub struct:VkBufferId = { int32:slot; uint32:gen; };
+#[derive(Copy)]
+pub struct:VkImageId = { int32:slot; uint32:gen; };
+#[derive(Copy)]
+pub struct:VkSamplerId = { int32:slot; uint32:gen; };
+#[derive(Copy)]
+pub struct:VkLayoutId = { int32:slot; uint32:gen; };
+#[derive(Copy)]
+pub struct:VkPipelineId = { int32:slot; uint32:gen; };
+#[derive(Copy)]
+pub struct:VkSwapchainId = { int32:slot; uint32:gen; };
+
+pub fixed int64:MOST_HANDLES = 65536i64;
+
+#[derive(Copy)]
+pub enum:HandleKind = { Nothing; Buffer; Image; Sampler; Layout; Pipeline; Swapchain; Memory; Session; };
+
+#[derive(Copy)]
+struct:HandlePlace = { uint32:gen; HandleKind:kind; bool:retired; uint64:after; int32:next; };       // `after`: the frame that has to be over; `next`: the place behind it in a list
+
+pub struct:HandleTable = {
+    List<HandlePlace>:places;
+    uint32:seed;                    // the generation that places begin with
+    int32:free;                     // the first free place, or -1
+    int32:oldest; int32:newest;     // of those that wait for the GPU, or -1
+    int64:live;
+};
+
+// `seed` has to be larger than every generation of a table before this one: the ones of a driver that has died must not mean anything to the next.
+pub func:handle_table = HandleTable(uint32:seed) never fails {
+    pass HandleTable{ places: raw list_init::<HandlePlace>(64i64), seed: is (seed == 0u32) : 1u32 : seed, free: -1i32, oldest: -1i32, newest: -1i32, live: 0i64 };
+};
+
+#[derive(Copy)]
+pub struct:GpuHandle = { int32:slot; uint32:gen; };
+pub fixed GpuHandle:NO_HANDLE = GpuHandle{ slot: 0i32, gen: 0u32 };
+
+// As it goes over the wire.
+pub func:pack_handle = int64(int32:slot, uint32:gen) pure never fails { pass (((gen => uint64) << 32u64) | ((slot => int64) =>! uint64 & 4294967295u64)) =>! int64; };
+pub func:unpack_handle = GpuHandle(int64:v) pure never fails {
+    uint64:u = v =>! uint64;
+    pass GpuHandle{ slot: ((u & 2147483647u64) =>! int64) =>! int32, gen: (u >> 32u64) =>! uint32 };
+};
+
+// A new one, or NO_HANDLE when there are 65,536 already.
+pub func:new_handle = GpuHandle(HandleTable->:t, HandleKind:kind) never fails {
+    int32:slot = t.free;
+    if (slot >= 0i32) { t.free = t.places[slot => int64].next; }
+    else {
+        if (t.places.count >= MOST_HANDLES) { pass NO_HANDLE; }
+        slot = t.places.count =>! int32;
+        drop list_push(@t.places, HandlePlace{ gen: t.seed, kind: HandleKind.Nothing, retired: false, after: 0u64, next: -1i32 });
+    }
+    int64:i = slot => int64;
+    t.places[i].kind = kind;
+    t.places[i].retired = false;
+    t.live = t.live + 1i64;
+    pass GpuHandle{ slot: slot, gen: t.places[i].gen };
+};
+
+pub func:is_live = bool(HandleTable->:t, int32:slot, uint32:gen, HandleKind:kind) never fails {
+    int64:i = slot => int64;
+    if ((i < 0i64) || (i >= t.places.count) || (gen == 0u32) || (kind == HandleKind.Nothing)) { pass false; }
+    HandlePlace:p = t.places[i];
+    pass ((p.gen == gen) && (p.kind == kind) && (!p.retired));
+};
+
+// From now on nobody may use it, and once the frame `after` is over its place can be given away. Frames have to be named in their order. False for one that isn't there.
+pub func:retire_handle = bool(HandleTable->:t, int32:slot, uint32:gen, HandleKind:kind, uint64:after) never fails {
+    if (!(raw is_live(t, slot, gen, kind))) { pass false; }
+    int64:i = slot => int64;
+    t.places[i].retired = true;
+    t.places[i].after = after;
+    t.places[i].next = -1i32;
+    if (t.newest >= 0i32) { t.places[t.newest => int64].next = slot; } else { t.oldest = slot; }
+    t.newest = slot;
+    t.live = t.live - 1i64;
+    pass true;
+};
+
+#[derive(Copy)]
+pub struct:Collected = { bool:some; GpuHandle:handle; HandleKind:kind; };
+
+// One of those that the GPU has finished with, now that the frame `completed` is over: the driver can be told to destroy it, and its place is free. To be called until there is none.
+pub func:collect_handle = Collected(HandleTable->:t, uint64:completed) never fails {
+    Collected:none = Collected{ some: false, handle: NO_HANDLE, kind: HandleKind.Nothing };
+    int32:slot = t.oldest;
+    if (slot < 0i32) { pass none; }
+    int64:i = slot => int64;
+    HandlePlace:p = t.places[i];
+    if (p.after > completed) { pass none; }
+    t.oldest = p.next;
+    if (t.oldest < 0i32) { t.newest = -1i32; }
+    // A place that was given away four billion times is not used again
+    uint32:gen = p.gen;
+    t.places[i].kind = HandleKind.Nothing;
+    t.places[i].retired = false;
+    if (gen < 4294967295u32) {
+        t.places[i].gen = gen + 1u32;
+        t.places[i].next = t.free;
+        t.free = slot;
+    }
+    pass Collected{ some: true, handle: GpuHandle{ slot: slot, gen: gen }, kind: p.kind };
+};
+
+// A generation that no handle of this table has had: the seed for the next one.
+pub func:next_seed = uint32(HandleTable->:t) never fails {
+    uint32:most = t.seed;
+    int64:i = 0i64;
+    while (i < t.places.count) decreases (t.places.count - i) { if (t.places[i].gen > most) { most = t.places[i].gen; } i = i + 1i64; }
+    pass (is (most == 4294967295u32) : most : most + 1u32);
+};

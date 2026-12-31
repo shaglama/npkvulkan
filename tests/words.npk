@@ -1,0 +1,44 @@
+mod:words;
+
+// Numbers in the cases and the answers of a test program.
+
+pub struct:Out = { buffer:bytes; int64:n; };
+
+pub func:out_make = Out() never fails { pass Out{ bytes: buffer_new(1048576i64), n: 0i64 }; };
+
+func:make_room = NIL(Out->:o, int64:n) never fails {
+    if (o.n + n > o.bytes.len) {
+        buffer:more = buffer_new((2i64 * o.bytes.len) + n);
+        int64:k = 0i64;
+        while (k < o.n) decreases (o.n - k) { more[k] = o.bytes[k]; k = k + 1i64; }
+        o.bytes = move(more);
+    }
+    pass NIL;
+};
+
+// `size` bytes of v, the lowest first.
+pub func:put_bytes = NIL(Out->:o, int64:v, int64:size) never fails {
+    drop make_room(o, size);
+    int64:i = 0i64;
+    while (i < size) decreases (size - i) { o.bytes[o.n + i] = ((v >> (8i64 * i)) & 255i64) =>! uint8; i = i + 1i64; }
+    o.n = o.n + size;
+    pass NIL;
+};
+
+pub func:put_byte = NIL(Out->:o, uint8:v) never fails { drop put_bytes(o, v => int64, 1i64); pass NIL; };
+pub func:put32 = NIL(Out->:o, int64:v) never fails { drop put_bytes(o, v, 4i64); pass NIL; };
+pub func:put64 = NIL(Out->:o, int64:v) never fails { drop put_bytes(o, v, 8i64); pass NIL; };
+pub func:put_text = NIL(Out->:o, fixed uint8[]:t) never fails {
+    drop make_room(o, t.len);
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) { o.bytes[o.n + i] = t[i]; i = i + 1i64; }
+    o.n = o.n + t.len;
+    pass NIL;
+};
+
+pub func:get64 = int64(fixed uint8[]:b, int64:at) never fails {
+    uint64:u = 0u64;
+    int64:i = 8i64;
+    while (i > 0i64) decreases i { i = i - 1i64; u = (u << 8u64) | (b[at + i] => uint64); }
+    pass (u =>! int64);
+};

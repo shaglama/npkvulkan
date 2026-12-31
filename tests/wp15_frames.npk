@@ -1,0 +1,194 @@
+mod:wp15_frames;
+
+use "../src/contracts/handles.npk".*;
+use "../src/contracts/types_limits.npk".*;
+use "../src/contracts/wire_opcodes.npk".*;
+use "../src/encode/cmd_stream.npk".*;
+use "../src/sync_graph/hazard_tracker.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:kind_of = HandleKind(int64:k) pure never fails {
+    pick (k) { (1i64) { pass HandleKind.Buffer; }, (2i64) { pass HandleKind.Image; }, (3i64) { pass HandleKind.Pipeline; }, (*) { pass HandleKind.Nothing; } }
+};
+
+func:number_of_fault = int64(EncodeFault:f) pure never fails {
+    pick (f) {
+        (EncodeFault.None) { pass 0i64; }, (EncodeFault.Full) { pass 1i64; }, (EncodeFault.InRendering) { pass 2i64; }, (EncodeFault.NotInRendering) { pass 3i64; }, (EncodeFault.NoPipeline) { pass 4i64; },
+        (EncodeFault.BadValue) { pass 5i64; }
+    }
+};
+
+// A command by its number on the wire, with the fields that it has there.
+func:encode = NIL(CmdEncoder->:e, int64:op, fixed uint8[]:b, int64:p, int64:n) never fails {
+    int64[40]:v = [];
+    int64:i = 0i64;
+    while ((i < n) && (i < 40i64)) decreases (40i64 - i) { v[i] = raw get64(b, p + (8i64 * i)); i = i + 1i64; }
+    pick (op) {
+        (OP_BEGIN_RENDERING) {
+            ColorTarget[8]:c = [];
+            i = 0i64;
+            while ((i < v[4i64]) && (i < 8i64)) decreases (8i64 - i) {
+                c[i] = ColorTarget{ image: v[8i64 + (2i64 * i)], what: v[9i64 + (2i64 * i)], clear: [1u32, 2u32, 3u32, (i =>! uint32) + 4u32] };
+                i = i + 1i64;
+            }
+            drop cmd_begin_rendering(e, v[0i64], v[1i64], v[2i64], v[3i64], c[0i64...i], DepthTarget{ image: v[5i64], what: v[6i64], clear: (v[7i64] & 4294967295i64) =>! uint32 });
+        },
+        (OP_END_RENDERING) { drop cmd_end_rendering(e); },
+        (OP_VIEWPORT) { drop cmd_viewport(e, v[0i64], v[1i64], v[2i64], v[3i64], v[4i64], v[5i64], v[6i64], v[7i64]); },
+        (OP_BIND_PIPELINE) { drop cmd_bind_pipeline(e, v[0i64]); },
+        (OP_PUSH_CONSTANTS) { drop cmd_push_constants(e, v[0i64], b[(p + 16i64)...(p + 16i64 + v[1i64])]); },
+        (OP_PUSH_DESCRIPTORS) {
+            PushedDescriptor[40]:d = [];
+            i = 0i64;
+            while ((i < v[0i64]) && (i < 40i64)) decreases (40i64 - i) { d[i] = PushedDescriptor{ binding: i, type: v[1i64], thing: v[2i64], offset: v[3i64], bytes: v[4i64], sampler: v[5i64] }; i = i + 1i64; }
+            drop cmd_push_descriptors(e, d[0i64...i]);
+        },
+        (OP_BIND_FRAME) { drop cmd_bind_frame(e, v[0i64]); },
+        (OP_BIND_VERTICES) { drop cmd_bind_vertices(e, v[0i64], v[1i64], v[2i64]); },
+        (OP_BIND_INDEX) { drop cmd_bind_index(e, v[0i64], v[1i64], v[2i64]); },
+        (OP_DRAW) { drop cmd_draw(e, v[0i64], v[1i64], v[2i64], v[3i64]); },
+        (OP_DRAW_INDEXED) { drop cmd_draw_indexed_instanced(e, v[0i64], v[1i64], v[2i64], v[3i64], v[4i64]); },
+        (OP_DISPATCH) { drop cmd_dispatch(e, v[0i64], v[1i64], v[2i64]); },
+        (OP_COPY_BUFFER) { drop cmd_copy_buffer(e, v[0i64], v[1i64], v[2i64], v[3i64], v[4i64]); },
+        (OP_COPY_TO_IMAGE) { drop cmd_copy_to_image(e, v[0i64], v[1i64], v[2i64], v[3i64], ImagePart{ level: v[4i64], x: v[5i64], y: v[6i64], width: v[7i64], height: v[8i64] }); },
+        (OP_COPY_FROM_IMAGE) { drop cmd_copy_from_image(e, v[0i64], ImagePart{ level: v[1i64], x: v[2i64], y: v[3i64], width: v[4i64], height: v[5i64] }, v[6i64], v[7i64], v[8i64]); },
+        (OP_COPY_IMAGE) { drop cmd_copy_image(e, v[0i64], v[1i64], v[2i64], v[3i64], ImagePart{ level: 0i64, x: v[4i64], y: v[5i64], width: v[6i64], height: v[7i64] }); },
+        (OP_CLEAR_IMAGE) { drop cmd_clear_image(e, v[0i64], [1u32, 2u32, 3u32, 4u32]); },
+        (OP_STAGE) { drop cmd_stage(e, v[0i64], v[1i64], v[2i64], v[3i64]); },
+        (OP_TIMESTAMP) { drop cmd_timestamp(e, v[0i64]); },
+        (*) {
+            ImageBarrier[1]:m = [ImageBarrier{ image: v[0i64], before_stages: 1i64, before_access: 2i64, after_stages: 3i64, after_access: 4i64, before_layout: 5i64, after_layout: 6i64, level: 7i64, levels: 8i64 }];
+            BufferBarrier[1]:u = [BufferBarrier{ buffer_handle: v[1i64], before_stages: 11i64, before_access: 12i64, after_stages: 13i64, after_access: 14i64 }];
+            drop cmd_pipeline_barrier2(e, m[0i64...(is (v[0i64] == 0i64) : 0i64 : 1i64)], u[0i64...(is (v[1i64] == 0i64) : 0i64 : 1i64)]);
+        }
+    }
+    pass NIL;
+};
+
+// The case: 1 handles: steps of three numbers (0 a new one of a kind, 1 one goes after a frame, 2 frames up to this one are over, 3 whether one is live); 2 uses of one thing, with stages, accesses,
+// layout and whether what is there is forgotten (1), or that it was handed over (2); 3 commands, each with its number and how many fields it has; 4 so many draws, for their words.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        int64:p = c.from;
+        int64:x = 0i64;
+        int64:y = 0i64;
+        pick (c.n[0i64]) {
+            (1i64) {
+                HandleTable:t = raw handle_table(c.n[1i64] =>! uint32);
+                while (p + 32i64 <= c.to) decreases (c.to - p) {
+                    int64:v = raw get64(b, p + 8i64);
+                    HandleKind:k = raw kind_of(raw get64(b, p + 16i64));
+                    GpuHandle:h = raw unpack_handle(v);
+                    pick (raw get64(b, p)) {
+                        (0i64) { GpuHandle:n = raw new_handle(@t, k); drop put64(@o, raw pack_handle(n.slot, n.gen)); },
+                        (1i64) { drop put64(@o, is (raw retire_handle(@t, h.slot, h.gen, k, (raw get64(b, p + 24i64)) =>! uint64)) : 1i64 : 0i64); },
+                        (2i64) {
+                            int64:n = 0i64;
+                            Collected:g = raw collect_handle(@t, v =>! uint64);
+                            while (g.some) unbounded { n = n + 1i64; g = raw collect_handle(@t, v =>! uint64); }
+                            drop put64(@o, n);
+                        },
+                        (*) { drop put64(@o, is (raw is_live(@t, h.slot, h.gen, k)) : 1i64 : 0i64); }
+                    }
+                    p = p + 32i64;
+                }
+                x = t.live;
+                y = (raw next_seed(@t)) => int64;
+            },
+            (2i64) {
+                ResourceStateTable:t = raw state_table();
+                drop track(@t, 7i32, 9u32, 3i64);
+                while (p + 32i64 <= c.to) decreases (c.to - p) {
+                    if ((raw get64(b, p + 24i64)) == 2i64) { drop hand_over(@t, 7i32, 9u32, raw get64(b, p), raw get64(b, p + 16i64)); p = p + 32i64; continue; }
+                    Sync2Barrier:s = raw use_resource(@t, 7i32, 9u32, 1i64, raw get64(b, p), raw get64(b, p + 8i64), raw get64(b, p + 16i64), (raw get64(b, p + 24i64)) != 0i64);
+                    drop put64(@o, is (s.needed) : 1i64 : 0i64);
+                    drop put64(@o, s.before_stages);
+                    drop put64(@o, s.before_access);
+                    drop put64(@o, s.after_stages);
+                    drop put64(@o, s.after_access);
+                    drop put64(@o, s.before_layout);
+                    drop put64(@o, s.after_layout);
+                    p = p + 32i64;
+                }
+                x = is ((raw state_place(@t, 7i32, 8u32, 0i64)) < 0i64) : 1i64 : 0i64;
+                y = is ((raw state_place(@t, 7i32, 9u32, 3i64)) < 0i64) : 1i64 : 0i64;
+            },
+            (3i64) {
+                CmdEncoder:e = raw cmd_encoder();
+                while (p + 16i64 <= c.to) decreases (c.to - p) {
+                    int64:n = raw get64(b, p + 8i64);
+                    drop encode(@e, raw get64(b, p), b, p + 16i64, n);
+                    p = p + 16i64 + (8i64 * n);
+                }
+                x = raw number_of_fault(e.fault);
+                y = e.fault_at;
+                int64:i = 0i64;
+                while (i < e.words.count) decreases (e.words.count - i) { drop put64(@o, e.words[i]); i = i + 1i64; }
+            },
+            (*) {
+                CmdEncoder:e = raw cmd_encoder();
+                int64:i = 0i64;
+                ColorTarget[1]:t = [ColorTarget{ image: 5i64, what: 0i64, clear: [] }];
+                drop cmd_begin_rendering(@e, 0i64, 0i64, 100i64, 100i64, t[0i64...1i64], NO_DEPTH);
+                drop cmd_bind_pipeline(@e, 6i64);
+                while (i < c.n[1i64]) decreases (c.n[1i64] - i) { drop cmd_draw(@e, 4i64, 1i64, 0i64, i); i = i + 1i64; }
+                drop cmd_end_rendering(@e);
+                x = raw number_of_fault(e.fault);
+                y = e.words.count;
+            }
+        }
+        drop answer(x, y, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_barriers = int32() never fails {
+    UseState:s = NEVER_USED;
+    s.write_stages = raw veil_any(1i64);
+    s.write_access = raw veil_any(2i64);
+    s.read_stages = raw veil_any(3i64);
+    s.layout = raw veil_any(4i64);
+    s.seen = raw veil_int(1i64, 0i64, 8i64);
+    discard(raw synth_sync2_barrier(@s, raw veil_any(5i64), raw veil_any(6i64), raw veil_any(7i64), true));
+    discard(raw synth_sync2_barrier(@s, raw veil_any(8i64), raw veil_any(9i64), raw veil_any(10i64), false));
+    discard(raw unpack_handle(raw veil_any(11i64)));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit raw proof_barriers();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

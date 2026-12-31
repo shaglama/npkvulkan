@@ -1,0 +1,62 @@
+# Every gate of scripts/ci.sh on GitHub-hosted runners, in two parts.
+# Tools come from .github/ci/pins.env and are checked by sha256, and nothing here uses a secret. NIKOS is not available on hosted runners, so its proofs are left out there (NPKVULKAN_ALLOW_NO_NIKOS=1).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/2", "2/2"]
+    defaults:
+      run:
+        working-directory: npkvulkan
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: npkvulkan
+          persist-credentials: false
+
+      - name: Read pins
+        id: pins
+        run: |
+          source .github/ci/pins.env
+          echo "npkc=$NITPICK_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check out Nitpick beside it (its library and the driver SDK)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alternative-intelligence-cp/nitpick
+          ref: ${{ steps.pins.outputs.npkc }}
+          path: nitpick
+          persist-credentials: false
+
+      - name: Tool cache (keyed by compiler commit and CI files)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/npkvulkan-tools
+          key: npkvulkan-tools-ubuntu-24.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkvulkan/.github/ci/**') }}
+
+      - name: Set up pinned tools
+        run: bash .github/ci/setup-tools.sh "$HOME/npkvulkan-tools"
+
+      - name: Run gates
+        run: |
+          source "$HOME/npkvulkan-tools/env.sh"
+          bash scripts/ci.sh --part ${{ matrix.part }}

@@ -1,0 +1,86 @@
+mod:wp12_spirv;
+
+use "../src/spirv/spirv_builder.npk".*;
+use "../src/spirv/spirv_table.npk".*;
+use "../src/spirv/spirv_validator.npk".*;
+use "./batch.npk".*;
+use "./fixtures_spv.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:number_of = int64(SpirvValError:e) pure never fails {
+    pick (e) {
+        (SpirvValError.None) { pass 0i64; }, (SpirvValError.TooShort) { pass 1i64; }, (SpirvValError.TooLong) { pass 2i64; }, (SpirvValError.BadMagic) { pass 3i64; }, (SpirvValError.BadVersion) { pass 4i64; },
+        (SpirvValError.BadBound) { pass 5i64; }, (SpirvValError.BadSchema) { pass 6i64; }, (SpirvValError.BadLength) { pass 7i64; }, (SpirvValError.UnknownInstruction) { pass 8i64; },
+        (SpirvValError.BadOperands) { pass 9i64; }, (SpirvValError.WrongSection) { pass 10i64; }, (SpirvValError.BadMemoryModel) { pass 11i64; }, (SpirvValError.NoEntryPoint) { pass 12i64; },
+        (SpirvValError.BadId) { pass 13i64; }, (SpirvValError.DefinedTwice) { pass 14i64; }, (SpirvValError.NotDefinedYet) { pass 15i64; }, (SpirvValError.NeverDefined) { pass 16i64; },
+        (SpirvValError.WrongKind) { pass 17i64; }, (SpirvValError.BadFunction) { pass 18i64; }, (SpirvValError.TooManyMembers) { pass 19i64; }, (SpirvValError.TooDeep) { pass 20i64; },
+        (SpirvValError.NoOffset) { pass 21i64; }, (SpirvValError.PushTooLarge) { pass 22i64; }
+    }
+};
+
+// The case: 1 and the number of a fixture, for its words; or 2 and how many bytes of push constants there may be, with a module, for the report.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        List<uint32>:w = raw list_init::<uint32>(is (c.to > c.from) : ((c.to - c.from) / 4i64) + 1i64 : 16i64);
+        if (c.n[0i64] == 1i64) {
+            w = raw fixture(c.n[1i64]);
+            int64:i = 0i64;
+            while (i < w.count) decreases (w.count - i) { drop put32(@o, w[i] => int64); i = i + 1i64; }
+        } else {
+            int64:p = c.from;
+            while (p + 4i64 <= c.to) decreases (c.to - p) {
+                drop list_push(@w, (b[p] => uint32) | ((b[p + 1i64] => uint32) << 8u32) | ((b[p + 2i64] => uint32) << 16u32) | ((b[p + 3i64] => uint32) << 24u32));
+                p = p + 4i64;
+            }
+        }
+        SpirvReport:r = raw validate_spirv_module(w[0i64...w.count], c.n[1i64 + (is (c.n[0i64] == 1i64) : 1i64 : 0i64)]);
+        drop put64(@o, r.push_bytes);
+        drop put64(@o, r.bound);
+        drop put64(@o, is (r.demotes) : 1i64 : 0i64);
+        drop put64(@o, is (r.scalar_blocks) : 1i64 : 0i64);
+        drop answer(raw number_of(r.err), r.at, r.stages, w.count, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_words = int32() never fails {
+    discard(raw spirv_shape(raw veil_any(1i64)));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit raw proof_words();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

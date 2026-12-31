@@ -1,0 +1,131 @@
+mod:files;
+
+// Files and arguments for the command line and for the test programs. x86-64 Linux system calls.
+
+fixed int64:SYS_READ       = 0i64;
+fixed int64:SYS_WRITE      = 1i64;
+fixed int64:SYS_CLOSE      = 3i64;
+fixed int64:SYS_FSTAT      = 5i64;
+fixed int64:SYS_OPENAT     = 257i64;
+fixed int64:SYS_UNLINKAT   = 263i64;
+fixed int64:AT_FDCWD       = -100i64;
+fixed int64:OPEN_READ      = 524288i64;     // O_CLOEXEC
+fixed int64:OPEN_NEW       = 524481i64;     // O_CLOEXEC | O_WRONLY | O_CREAT | O_EXCL
+fixed int64:NEW_FILE_MODE  = 420i64;        // 0644
+fixed int64:STAT_BYTES     = 144i64;
+fixed int64:STAT_MODE_AT   = 24i64;
+fixed int64:STAT_SIZE_AT   = 48i64;
+fixed int64:MODE_FORMAT    = 61440i64;      // 0170000
+fixed int64:MODE_FILE      = 32768i64;
+
+pub fixed int64:STDOUT = 1i64;
+pub fixed int64:STDERR = 2i64;
+
+// The bytes with a NUL behind them, as the kernel wants a path.
+func:c_path = buffer(fixed uint8[]:name) never fails {
+    buffer:p = buffer_new(name.len + 1i64);
+    int64:i = 0i64;
+    while (i < name.len) decreases (name.len - i) { p[i] = name[i]; i = i + 1i64; }
+    pass p;
+};
+
+func:open_file = int64(fixed uint8[]:path, int64:flags) never fails {
+    buffer:p = raw c_path(path);
+    Result<int64>:r = sys(SYS_OPENAT, AT_FDCWD, p[0i64...p.len].ptr, flags, NEW_FILE_MODE);
+    if (r.is_error) { pass -1i64; }
+    pass r.value;
+};
+
+func:close_file = bool(int64:file) never fails {
+    Result<int64>:r = sys(SYS_CLOSE, file);
+    pass (!r.is_error);
+};
+
+pub func:write_full = bool(int64:file, fixed uint8[]:from) never fails {
+    int64:done = 0i64;
+    while (done < from.len) decreases (from.len - done) {
+        fixed uint8[]:rest = from[done...from.len];
+        Result<int64>:r = sys(SYS_WRITE, file, rest.ptr =>! uint8->, rest.len);
+        if (r.is_error) { pass false; }
+        if (r.value <= 0i64) { pass false; }
+        done = done + r.value;
+    }
+    pass true;
+};
+
+pub func:say = NIL(int64:file, string:text) never fails {
+    string:line = string_concat(text, "\n");
+    discard(raw write_full(file, string_bytes(line)));
+    pass NIL;
+};
+
+pub struct:FileBytes = { bool:ok; buffer:bytes; };
+
+func:stat_field = int64(fixed uint8[]:b, int64:at, int64:n) never fails {
+    int64:v = 0i64;
+    int64:i = n;
+    while (i > 0i64) decreases i { i = i - 1i64; v = (v << 8i64) | (b[at + i] => int64); }
+    pass v;
+};
+
+// A whole regular file. A folder, a device or a file that can't be read is not ok.
+pub func:load_file = FileBytes(string:path) never fails { pass (raw load_path(string_bytes(path))); };
+pub func:load_path = FileBytes(fixed uint8[]:path) never fails {
+    int64:file = raw open_file(path, OPEN_READ);
+    if (file < 0i64) { pass FileBytes{ ok: false, bytes: buffer_new(0i64) }; }
+    buffer:stat = buffer_new(STAT_BYTES);
+    Result<int64>:r = sys(SYS_FSTAT, file, stat[0i64...STAT_BYTES].ptr);
+    int64:size = -1i64;
+    if (!r.is_error) {
+        if (((raw stat_field(stat[0i64...STAT_BYTES], STAT_MODE_AT, 4i64)) & MODE_FORMAT) == MODE_FILE) {
+            size = raw stat_field(stat[0i64...STAT_BYTES], STAT_SIZE_AT, 8i64);
+        }
+    }
+    buffer:b = buffer_new(is (size > 0i64) : size : 0i64);
+    int64:have = 0i64;
+    bool:good = (size >= 0i64);
+    while (good && (have < size)) decreases (size - have) {
+        uint8[]:rest = b[have...size];
+        Result<int64>:got = sys(SYS_READ, file, rest.ptr, rest.len);
+        if (got.is_error) { good = false; }
+        else {
+            if (got.value <= 0i64) { good = false; } else { have = have + got.value; }
+        }
+    }
+    discard(raw close_file(file));
+    pass FileBytes{ ok: good, bytes: move(b) };
+};
+
+// Writes a file that must not exist yet, and leaves none behind when that fails.
+pub func:save_file = bool(string:path, fixed uint8[]:bytes) never fails {
+    int64:file = raw open_file(string_bytes(path), OPEN_NEW);
+    if (file < 0i64) { pass false; }
+    bool:wrote = raw write_full(file, bytes);
+    bool:closed = raw close_file(file);
+    if (wrote && closed) { pass true; }
+    buffer:p = raw c_path(string_bytes(path));
+    Result<int64>:r = sys(SYS_UNLINKAT, AT_FDCWD, p[0i64...p.len].ptr, 0i64);
+    if (r.is_error) { }
+    pass false;
+};
+
+// Argument i, or "" when there is none.
+pub func:arg = string(cstring[]:argv, int64:i) never fails {
+    if (i >= argv.len) { pass ""; }
+    pass string_concat(string_from_bytes(argv[i].ptr, argv[i].len), "");
+};
+
+// The decimal number that the text is, or -1.
+pub func:number = int64(string:text) never fails {
+    fixed uint8[]:t = string_bytes(text);
+    if ((t.len == 0i64) || (t.len > 18i64)) { pass -1i64; }
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < t.len) decreases (t.len - i) {
+        int64:d = (t[i] => int64) - 48i64;
+        if ((d < 0i64) || (d > 9i64)) { pass -1i64; }
+        v = v * 10i64 + d;
+        i = i + 1i64;
+    }
+    pass v;
+};

@@ -1,0 +1,456 @@
+mod:spirv_builder;
+
+// Makes modules of SPIR-V 1.6, a word after the other, without any compiler. Whoever uses it says instructions and gets numbers back; types and constants that are asked for twice are the same
+// ones, and everything ends up in the section where it belongs. The same calls always give the same words.
+use "./spirv_validator.npk".{SPIRV_MAGIC, SPIRV_VERSION_1_6};
+
+// --- The numbers of what is said most
+
+pub fixed uint32:CAP_MATRIX = 0u32;
+pub fixed uint32:CAP_SHADER = 1u32;
+pub fixed uint32:CAP_INT64 = 11u32;
+pub fixed uint32:CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM = 5307u32;
+pub fixed uint32:CAP_RUNTIME_DESCRIPTOR_ARRAY = 5302u32;
+pub fixed uint32:CAP_DEMOTE = 5379u32;
+
+pub fixed uint32:CLASS_UNIFORM_CONSTANT = 0u32;         // images and samplers
+pub fixed uint32:CLASS_INPUT = 1u32;
+pub fixed uint32:CLASS_UNIFORM = 2u32;
+pub fixed uint32:CLASS_OUTPUT = 3u32;
+pub fixed uint32:CLASS_WORKGROUP = 4u32;
+pub fixed uint32:CLASS_PRIVATE = 6u32;
+pub fixed uint32:CLASS_FUNCTION = 7u32;
+pub fixed uint32:CLASS_PUSH_CONSTANT = 9u32;
+pub fixed uint32:CLASS_STORAGE_BUFFER = 12u32;
+
+pub fixed uint32:MODEL_VERTEX = 0u32;
+pub fixed uint32:MODEL_FRAGMENT = 4u32;
+pub fixed uint32:MODEL_COMPUTE = 5u32;
+pub fixed uint32:MODE_ORIGIN_UPPER_LEFT = 7u32;
+pub fixed uint32:MODE_LOCAL_SIZE = 17u32;
+pub fixed uint32:MODE_LOCAL_SIZE_ID = 38u32;
+
+pub fixed uint32:DEC_BLOCK = 2u32;
+pub fixed uint32:DEC_ARRAY_STRIDE = 6u32;
+pub fixed uint32:DEC_MATRIX_STRIDE = 7u32;
+pub fixed uint32:DEC_COLUMN_MAJOR = 5u32;
+pub fixed uint32:DEC_BUILTIN = 11u32;
+pub fixed uint32:DEC_FLAT = 14u32;
+pub fixed uint32:DEC_NON_WRITABLE = 24u32;
+pub fixed uint32:DEC_LOCATION = 30u32;
+pub fixed uint32:DEC_INDEX = 32u32;                     // of an output, for blending with two sources
+pub fixed uint32:DEC_BINDING = 33u32;
+pub fixed uint32:DEC_DESCRIPTOR_SET = 34u32;
+pub fixed uint32:DEC_OFFSET = 35u32;
+pub fixed uint32:DEC_SPEC_ID = 1u32;
+pub fixed uint32:DEC_NON_UNIFORM = 5300u32;
+
+pub fixed uint32:BUILTIN_POSITION = 0u32;
+pub fixed uint32:BUILTIN_FRAG_COORD = 15u32;
+pub fixed uint32:BUILTIN_GLOBAL_INVOCATION = 28u32;
+pub fixed uint32:BUILTIN_LOCAL_INVOCATION = 27u32;
+pub fixed uint32:BUILTIN_WORKGROUP = 26u32;
+pub fixed uint32:BUILTIN_VERTEX_INDEX = 42u32;
+pub fixed uint32:BUILTIN_INSTANCE_INDEX = 43u32;
+
+pub fixed uint32:SPV_LOAD = 61u32;
+pub fixed uint32:SPV_STORE = 62u32;
+pub fixed uint32:SPV_ACCESS_CHAIN = 65u32;
+pub fixed uint32:SPV_ARRAY_LENGTH = 68u32;
+pub fixed uint32:SPV_VECTOR_SHUFFLE = 79u32;
+pub fixed uint32:SPV_CONSTRUCT = 80u32;
+pub fixed uint32:SPV_EXTRACT = 81u32;
+pub fixed uint32:SPV_SAMPLED_IMAGE = 86u32;
+pub fixed uint32:SPV_SAMPLE = 87u32;
+pub fixed uint32:SPV_SAMPLE_LOD = 88u32;
+pub fixed uint32:SPV_FETCH = 95u32;
+pub fixed uint32:SPV_IMAGE_WRITE = 99u32;
+pub fixed uint32:SPV_F_TO_U = 109u32;
+pub fixed uint32:SPV_U_TO_F = 112u32;
+pub fixed uint32:SPV_BITCAST = 124u32;
+pub fixed uint32:SPV_I_ADD = 128u32;
+pub fixed uint32:SPV_F_ADD = 129u32;
+pub fixed uint32:SPV_I_SUB = 130u32;
+pub fixed uint32:SPV_F_SUB = 131u32;
+pub fixed uint32:SPV_I_MUL = 132u32;
+pub fixed uint32:SPV_F_MUL = 133u32;
+pub fixed uint32:SPV_F_DIV = 136u32;
+pub fixed uint32:SPV_VECTOR_TIMES_SCALAR = 142u32;
+pub fixed uint32:SPV_DOT = 148u32;
+pub fixed uint32:SPV_SELECT = 169u32;
+pub fixed uint32:SPV_I_EQUAL = 170u32;
+pub fixed uint32:SPV_U_LESS = 176u32;
+pub fixed uint32:SPV_F_LESS = 184u32;
+pub fixed uint32:SPV_SHIFT_RIGHT = 194u32;
+pub fixed uint32:SPV_SHIFT_LEFT = 196u32;
+pub fixed uint32:SPV_BIT_OR = 197u32;
+pub fixed uint32:SPV_BIT_AND = 199u32;
+pub fixed uint32:SPV_CONTROL_BARRIER = 224u32;
+pub fixed uint32:SPV_PHI = 245u32;
+pub fixed uint32:SPV_LOOP_MERGE = 246u32;
+pub fixed uint32:SPV_SELECTION_MERGE = 247u32;
+pub fixed uint32:SPV_BRANCH = 249u32;
+pub fixed uint32:SPV_BRANCH_IF = 250u32;
+pub fixed uint32:SPV_RETURN = 253u32;
+pub fixed uint32:SPV_RETURN_VALUE = 254u32;
+
+// Of GLSL.std.450
+pub fixed uint32:GLSL_FLOOR = 8u32;
+pub fixed uint32:GLSL_FRACT = 10u32;
+pub fixed uint32:GLSL_SQRT = 31u32;
+pub fixed uint32:GLSL_F_MIN = 37u32;
+pub fixed uint32:GLSL_F_MAX = 40u32;
+pub fixed uint32:GLSL_F_CLAMP = 43u32;
+pub fixed uint32:GLSL_F_MIX = 46u32;
+
+// --- The builder
+
+pub struct:SpirvBuilder = {
+    uint32:next;                    // the first number that nobody has
+    uint32:glsl;                    // the instructions of GLSL.std.450, once they were asked for
+    List<uint32>:capabilities;
+    List<uint32>:extensions;
+    List<uint32>:imports;
+    List<uint32>:entries;
+    List<uint32>:modes;
+    List<uint32>:names;
+    List<uint32>:decorations;
+    List<uint32>:globals;           // types, constants and variables
+    List<uint32>:functions;
+};
+
+pub func:spirv_builder = SpirvBuilder() never fails {
+    SpirvBuilder:b = SpirvBuilder{ next: 1u32, glsl: 0u32, capabilities: raw list_init::<uint32>(8i64), extensions: raw list_init::<uint32>(8i64), imports: raw list_init::<uint32>(8i64),
+                                   entries: raw list_init::<uint32>(16i64), modes: raw list_init::<uint32>(8i64), names: raw list_init::<uint32>(16i64), decorations: raw list_init::<uint32>(64i64),
+                                   globals: raw list_init::<uint32>(128i64), functions: raw list_init::<uint32>(128i64) };
+    drop need_capability(@b, CAP_SHADER);
+    pass b;
+};
+
+pub func:new_id = uint32(SpirvBuilder->:b) never fails {
+    uint32:id = b.next;
+    b.next = id + 1u32;
+    pass id;
+};
+
+func:start = NIL(List<uint32>->:l, uint32:op, int64:words) never fails { drop list_push(l, ((words =>! uint32) << 16u32) | op); pass NIL; };
+func:add_all = NIL(List<uint32>->:l, fixed uint32[]:w) never fails {
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { drop list_push(l, w[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+// A string with a 0 behind it, in whole words.
+func:text_words = int64(string:s) never fails { pass (string_byte_length(s) / 4i64) + 1i64; };
+func:add_text = NIL(List<uint32>->:l, string:s) never fails {
+    fixed uint8[]:t = string_bytes(s);
+    int64:n = (t.len / 4i64) + 1i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:w = 0u32;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) {
+            if ((4i64 * i) + k < t.len) { w = w | ((t[(4i64 * i) + k] => uint32) << ((8i64 * k) =>! uint32)); }
+            k = k + 1i64;
+        }
+        drop list_push(l, w);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:need_capability = NIL(SpirvBuilder->:b, uint32:capability) never fails {
+    int64:i = 0i64;
+    while (i + 1i64 < b.capabilities.count) decreases (b.capabilities.count - i) {
+        if (b.capabilities[i + 1i64] == capability) { pass NIL; }
+        i = i + 2i64;
+    }
+    drop start(@b.capabilities, 17u32, 2i64);
+    drop list_push(@b.capabilities, capability);
+    pass NIL;
+};
+
+pub func:need_extension = NIL(SpirvBuilder->:b, string:name) never fails {
+    drop start(@b.extensions, 10u32, 1i64 + (raw text_words(name)));
+    drop add_text(@b.extensions, name);
+    pass NIL;
+};
+
+// --- Types, constants and variables
+
+// The number of a type or a constant with these words, which is made when there is none yet. `typed`: the first of them is its type, and stands before the number.
+func:global = uint32(SpirvBuilder->:b, uint32:op, bool:typed, fixed uint32[]:w) never fails {
+    int64:len = w.len + 2i64;
+    uint32:first = ((len =>! uint32) << 16u32) | op;
+    int64:id_at = is (typed) : 2i64 : 1i64;
+    int64:i = 0i64;
+    while (i < b.globals.count) decreases (b.globals.count - i) {
+        int64:n = (b.globals[i] >> 16u32) => int64;
+        if (n < 1i64) { break; }
+        if (b.globals[i] == first) {
+            bool:same = true;
+            int64:k = 0i64;
+            while ((k < w.len) && same) decreases (w.len - k) {
+                int64:at = i + 1i64 + k + (is (k + 1i64 >= id_at) : 1i64 : 0i64);
+                if (b.globals[at] != w[k]) { same = false; }
+                k = k + 1i64;
+            }
+            if (same) { pass b.globals[i + id_at]; }
+        }
+        i = i + n;
+    }
+    pass (raw new_global(b, op, typed, w));
+};
+
+func:new_global = uint32(SpirvBuilder->:b, uint32:op, bool:typed, fixed uint32[]:w) never fails {
+    uint32:id = raw new_id(b);
+    drop start(@b.globals, op, w.len + 2i64);
+    if (typed && (w.len > 0i64)) {
+        drop list_push(@b.globals, w[0i64]);
+        drop list_push(@b.globals, id);
+        drop add_all(@b.globals, w[1i64...w.len]);
+    } else {
+        drop list_push(@b.globals, id);
+        drop add_all(@b.globals, w);
+    }
+    pass id;
+};
+
+pub func:op_type_void = uint32(SpirvBuilder->:b) never fails { uint32[1]:w = []; pass (raw global(b, 19u32, false, w[0i64...0i64])); };
+pub func:op_type_bool = uint32(SpirvBuilder->:b) never fails { uint32[1]:w = []; pass (raw global(b, 20u32, false, w[0i64...0i64])); };
+pub func:op_type_int = uint32(SpirvBuilder->:b, uint32:bits, bool:signed) never fails { uint32[2]:w = [bits, is (signed) : 1u32 : 0u32]; pass (raw global(b, 21u32, false, w[0i64...2i64])); };
+pub func:op_type_float = uint32(SpirvBuilder->:b, uint32:bits) never fails { uint32[1]:w = [bits]; pass (raw global(b, 22u32, false, w[0i64...1i64])); };
+pub func:op_type_vector = uint32(SpirvBuilder->:b, uint32:of, uint32:count) never fails { uint32[2]:w = [of, count]; pass (raw global(b, 23u32, false, w[0i64...2i64])); };
+pub func:op_type_matrix = uint32(SpirvBuilder->:b, uint32:column, uint32:count) never fails { uint32[2]:w = [column, count]; pass (raw global(b, 24u32, false, w[0i64...2i64])); };
+
+// Two dimensions, one layer and one sample: to be sampled or fetched from, or to be written to in the given format.
+pub func:op_type_image_2d = uint32(SpirvBuilder->:b, uint32:of, bool:storage, uint32:format) never fails {
+    uint32[7]:w = [of, 1u32, 0u32, 0u32, 0u32, is (storage) : 2u32 : 1u32, format];
+    pass (raw global(b, 25u32, false, w[0i64...7i64]));
+};
+pub func:op_type_sampler = uint32(SpirvBuilder->:b) never fails { uint32[1]:w = []; pass (raw global(b, 26u32, false, w[0i64...0i64])); };
+pub func:op_type_sampled_image = uint32(SpirvBuilder->:b, uint32:image) never fails { uint32[1]:w = [image]; pass (raw global(b, 27u32, false, w[0i64...1i64])); };
+
+// With bytes from one element to the next, or 0 when it isn't in the memory of a buffer.
+pub func:op_type_array = uint32(SpirvBuilder->:b, uint32:of, uint32:count, uint32:stride) never fails {
+    uint32[2]:w = [of, raw op_const_u32(b, count)];
+    if (stride == 0u32) { pass (raw global(b, 28u32, false, w[0i64...2i64])); }
+    uint32:id = raw new_global(b, 28u32, false, w[0i64...2i64]);
+    uint32[1]:s = [stride];
+    drop op_decorate(b, id, DEC_ARRAY_STRIDE, s[0i64...1i64]);
+    pass id;
+};
+pub func:op_type_runtime_array = uint32(SpirvBuilder->:b, uint32:of, uint32:stride) never fails {
+    uint32[1]:w = [of];
+    uint32:id = raw new_global(b, 29u32, false, w[0i64...1i64]);
+    uint32[1]:s = [stride];
+    if (stride != 0u32) { drop op_decorate(b, id, DEC_ARRAY_STRIDE, s[0i64...1i64]); }
+    pass id;
+};
+
+// Two structures are never the same one, whatever is in them: each has its own decorations.
+pub func:op_type_struct = uint32(SpirvBuilder->:b, fixed uint32[]:members) never fails { pass (raw new_global(b, 30u32, false, members)); };
+
+// A structure in the memory of a buffer: with the byte where each member is.
+pub func:op_type_block = uint32(SpirvBuilder->:b, fixed uint32[]:members, fixed uint32[]:offsets) never fails {
+    uint32:id = raw op_type_struct(b, members);
+    uint32[1]:none = [];
+    drop op_decorate(b, id, DEC_BLOCK, none[0i64...0i64]);
+    drop place_members(b, id, offsets);
+    pass id;
+};
+pub func:place_members = NIL(SpirvBuilder->:b, uint32:id, fixed uint32[]:offsets) never fails {
+    int64:i = 0i64;
+    while (i < offsets.len) decreases (offsets.len - i) {
+        uint32[1]:o = [offsets[i]];
+        drop op_member_decorate(b, id, i =>! uint32, DEC_OFFSET, o[0i64...1i64]);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:op_type_pointer = uint32(SpirvBuilder->:b, uint32:class, uint32:to) never fails { uint32[2]:w = [class, to]; pass (raw global(b, 32u32, false, w[0i64...2i64])); };
+
+// What it gives, and then what it takes.
+pub func:op_type_function = uint32(SpirvBuilder->:b, fixed uint32[]:types) never fails { pass (raw global(b, 33u32, false, types)); };
+
+pub func:op_const_u32 = uint32(SpirvBuilder->:b, uint32:v) never fails { uint32[2]:w = [raw op_type_int(b, 32u32, false), v]; pass (raw global(b, 43u32, true, w[0i64...2i64])); };
+pub func:op_const_i32 = uint32(SpirvBuilder->:b, int32:v) never fails {
+    uint32[2]:w = [raw op_type_int(b, 32u32, true), ((v => int64) & 4294967295i64) =>! uint32];
+    pass (raw global(b, 43u32, true, w[0i64...2i64]));
+};
+// A number of 32 bits in floating point, by its bits: 1065353216 is 1.0.
+pub func:op_const_f32 = uint32(SpirvBuilder->:b, uint32:bits) never fails { uint32[2]:w = [raw op_type_float(b, 32u32), bits]; pass (raw global(b, 43u32, true, w[0i64...2i64])); };
+pub func:op_const_bool = uint32(SpirvBuilder->:b, bool:v) never fails { uint32[1]:w = [raw op_type_bool(b)]; pass (raw global(b, is (v) : 41u32 : 42u32, true, w[0i64...1i64])); };
+pub func:op_const_null = uint32(SpirvBuilder->:b, uint32:type) never fails { uint32[1]:w = [type]; pass (raw global(b, 46u32, true, w[0i64...1i64])); };
+// The type, and then the parts.
+pub func:op_const_composite = uint32(SpirvBuilder->:b, fixed uint32[]:type_and_parts) never fails { pass (raw global(b, 44u32, true, type_and_parts)); };
+// One that is set when the pipeline is made, by its number `spec`.
+pub func:op_spec_u32 = uint32(SpirvBuilder->:b, uint32:v, uint32:spec) never fails {
+    uint32[2]:w = [raw op_type_int(b, 32u32, false), v];
+    uint32:id = raw new_global(b, 50u32, true, w[0i64...2i64]);
+    uint32[1]:s = [spec];
+    drop op_decorate(b, id, DEC_SPEC_ID, s[0i64...1i64]);
+    pass id;
+};
+
+// A variable outside of functions. `to` is the type of what it holds.
+pub func:op_variable = uint32(SpirvBuilder->:b, uint32:class, uint32:to) never fails {
+    uint32[2]:w = [raw op_type_pointer(b, class, to), class];
+    pass (raw new_global(b, 59u32, true, w[0i64...2i64]));
+};
+
+// Several things in one call for what comes from outside: a descriptor, an input or an output by its location, or one that the pipeline gives.
+pub func:op_resource = uint32(SpirvBuilder->:b, uint32:class, uint32:to, uint32:set, uint32:binding) never fails {
+    uint32:id = raw op_variable(b, class, to);
+    uint32[1]:s = [set];
+    uint32[1]:n = [binding];
+    drop op_decorate(b, id, DEC_DESCRIPTOR_SET, s[0i64...1i64]);
+    drop op_decorate(b, id, DEC_BINDING, n[0i64...1i64]);
+    pass id;
+};
+pub func:op_location = uint32(SpirvBuilder->:b, uint32:class, uint32:to, uint32:location) never fails {
+    uint32:id = raw op_variable(b, class, to);
+    uint32[1]:n = [location];
+    drop op_decorate(b, id, DEC_LOCATION, n[0i64...1i64]);
+    pass id;
+};
+pub func:op_builtin = uint32(SpirvBuilder->:b, uint32:class, uint32:to, uint32:builtin) never fails {
+    uint32:id = raw op_variable(b, class, to);
+    uint32[1]:n = [builtin];
+    drop op_decorate(b, id, DEC_BUILTIN, n[0i64...1i64]);
+    pass id;
+};
+
+pub func:op_decorate = NIL(SpirvBuilder->:b, uint32:id, uint32:decoration, fixed uint32[]:values) never fails {
+    drop start(@b.decorations, 71u32, 3i64 + values.len);
+    drop list_push(@b.decorations, id);
+    drop list_push(@b.decorations, decoration);
+    drop add_all(@b.decorations, values);
+    pass NIL;
+};
+pub func:op_member_decorate = NIL(SpirvBuilder->:b, uint32:id, uint32:member, uint32:decoration, fixed uint32[]:values) never fails {
+    drop start(@b.decorations, 72u32, 4i64 + values.len);
+    drop list_push(@b.decorations, id);
+    drop list_push(@b.decorations, member);
+    drop list_push(@b.decorations, decoration);
+    drop add_all(@b.decorations, values);
+    pass NIL;
+};
+pub func:op_name = NIL(SpirvBuilder->:b, uint32:id, string:name) never fails {
+    drop start(@b.names, 5u32, 2i64 + (raw text_words(name)));
+    drop list_push(@b.names, id);
+    drop add_text(@b.names, name);
+    pass NIL;
+};
+
+// --- Functions
+
+pub func:op_function = uint32(SpirvBuilder->:b, uint32:returned, uint32:function_type) never fails {
+    uint32:id = raw new_id(b);
+    drop start(@b.functions, 54u32, 5i64);
+    drop list_push(@b.functions, returned);
+    drop list_push(@b.functions, id);
+    drop list_push(@b.functions, 0u32);
+    drop list_push(@b.functions, function_type);
+    pass id;
+};
+pub func:op_function_end = NIL(SpirvBuilder->:b) never fails { drop start(@b.functions, 56u32, 1i64); pass NIL; };
+
+// A block that has been spoken of before has its number already.
+pub func:op_label = NIL(SpirvBuilder->:b, uint32:id) never fails {
+    drop start(@b.functions, 248u32, 2i64);
+    drop list_push(@b.functions, id);
+    pass NIL;
+};
+
+// An instruction that gives something of a type.
+pub func:op_value = uint32(SpirvBuilder->:b, uint32:op, uint32:type, fixed uint32[]:operands) never fails {
+    uint32:id = raw new_id(b);
+    drop start(@b.functions, op, 3i64 + operands.len);
+    drop list_push(@b.functions, type);
+    drop list_push(@b.functions, id);
+    drop add_all(@b.functions, operands);
+    pass id;
+};
+// One that doesn't.
+pub func:op_effect = NIL(SpirvBuilder->:b, uint32:op, fixed uint32[]:operands) never fails {
+    drop start(@b.functions, op, 1i64 + operands.len);
+    drop add_all(@b.functions, operands);
+    pass NIL;
+};
+
+// The same with up to three operands, which most have.
+pub func:op1 = uint32(SpirvBuilder->:b, uint32:op, uint32:type, uint32:x) never fails { uint32[1]:w = [x]; pass (raw op_value(b, op, type, w[0i64...1i64])); };
+pub func:op2 = uint32(SpirvBuilder->:b, uint32:op, uint32:type, uint32:x, uint32:y) never fails { uint32[2]:w = [x, y]; pass (raw op_value(b, op, type, w[0i64...2i64])); };
+pub func:op3 = uint32(SpirvBuilder->:b, uint32:op, uint32:type, uint32:x, uint32:y, uint32:z) never fails { uint32[3]:w = [x, y, z]; pass (raw op_value(b, op, type, w[0i64...3i64])); };
+pub func:effect0 = NIL(SpirvBuilder->:b, uint32:op) never fails { drop start(@b.functions, op, 1i64); pass NIL; };
+pub func:effect1 = NIL(SpirvBuilder->:b, uint32:op, uint32:x) never fails { uint32[1]:w = [x]; drop op_effect(b, op, w[0i64...1i64]); pass NIL; };
+pub func:effect2 = NIL(SpirvBuilder->:b, uint32:op, uint32:x, uint32:y) never fails { uint32[2]:w = [x, y]; drop op_effect(b, op, w[0i64...2i64]); pass NIL; };
+pub func:effect3 = NIL(SpirvBuilder->:b, uint32:op, uint32:x, uint32:y, uint32:z) never fails { uint32[3]:w = [x, y, z]; drop op_effect(b, op, w[0i64...3i64]); pass NIL; };
+
+// An instruction of GLSL.std.450.
+pub func:op_glsl = uint32(SpirvBuilder->:b, uint32:type, uint32:instruction, fixed uint32[]:operands) never fails {
+    if (b.glsl == 0u32) {
+        b.glsl = raw new_id(b);
+        drop start(@b.imports, 11u32, 2i64 + (raw text_words("GLSL.std.450")));
+        drop list_push(@b.imports, b.glsl);
+        drop add_text(@b.imports, "GLSL.std.450");
+    }
+    uint32:id = raw new_id(b);
+    drop start(@b.functions, 12u32, 5i64 + operands.len);
+    drop list_push(@b.functions, type);
+    drop list_push(@b.functions, id);
+    drop list_push(@b.functions, b.glsl);
+    drop list_push(@b.functions, instruction);
+    drop add_all(@b.functions, operands);
+    pass id;
+};
+
+// --- The whole module
+
+// `interface` are all variables outside of functions that it uses.
+pub func:op_entry_point = NIL(SpirvBuilder->:b, uint32:model, uint32:function_id, string:name, fixed uint32[]:interface) never fails {
+    drop start(@b.entries, 15u32, 3i64 + (raw text_words(name)) + interface.len);
+    drop list_push(@b.entries, model);
+    drop list_push(@b.entries, function_id);
+    drop add_text(@b.entries, name);
+    drop add_all(@b.entries, interface);
+    pass NIL;
+};
+pub func:op_execution_mode = NIL(SpirvBuilder->:b, uint32:function_id, uint32:mode, fixed uint32[]:values) never fails {
+    // Those whose values are numbers of constants have an instruction of their own
+    drop start(@b.modes, is (mode == MODE_LOCAL_SIZE_ID) : 331u32 : 16u32, 3i64 + values.len);
+    drop list_push(@b.modes, function_id);
+    drop list_push(@b.modes, mode);
+    drop add_all(@b.modes, values);
+    pass NIL;
+};
+
+pub func:emit_header_1_6 = NIL(List<uint32>->:out, uint32:bound) never fails {
+    drop list_push(out, SPIRV_MAGIC);
+    drop list_push(out, SPIRV_VERSION_1_6);
+    drop list_push(out, 0u32);              // Khronos has given Nitpick no number for tools
+    drop list_push(out, bound);
+    drop list_push(out, 0u32);
+    pass NIL;
+};
+
+// All words, in the order that they have to have.
+pub func:spirv_words = List<uint32>(SpirvBuilder->:b) never fails {
+    List<uint32>:out = raw list_init::<uint32>(16i64 + b.globals.count + b.functions.count + b.decorations.count);
+    drop emit_header_1_6(@out, b.next);
+    drop add_all(@out, b.capabilities[0i64...b.capabilities.count]);
+    drop add_all(@out, b.extensions[0i64...b.extensions.count]);
+    drop add_all(@out, b.imports[0i64...b.imports.count]);
+    drop start(@out, 14u32, 3i64);
+    drop list_push(@out, 0u32);             // logical addresses
+    drop list_push(@out, 1u32);             // GLSL450
+    drop add_all(@out, b.entries[0i64...b.entries.count]);
+    drop add_all(@out, b.modes[0i64...b.modes.count]);
+    drop add_all(@out, b.names[0i64...b.names.count]);
+    drop add_all(@out, b.decorations[0i64...b.decorations.count]);
+    drop add_all(@out, b.globals[0i64...b.globals.count]);
+    drop add_all(@out, b.functions[0i64...b.functions.count]);
+    pass out;
+};

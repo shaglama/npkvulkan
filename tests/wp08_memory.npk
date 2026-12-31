@@ -1,0 +1,140 @@
+mod:wp08_memory;
+
+use "../src/memory/tlsf_allocator.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+// The kinds: 1 a pool of n[1] bytes with pairs of a size (negative to give back the block with that number) and an alignment; 2 spans to flush; 3 granularity; 4 bins; 5 all pieces, with sizes of
+// n[1] bytes; 6 types of memory.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        o.n = 0i64;
+        int64:p = c.from;
+        int64:x = 0i64;
+        int64:y = 0i64;
+        pick (c.n[0i64]) {
+            (1i64) {
+                TlsfPool:t = raw tlsf_pool(c.n[1i64]);
+                List<TlsfBlock>:got = raw list_init::<TlsfBlock>(64i64);
+                while (p + 16i64 <= c.to) decreases (c.to - p) {
+                    int64:size = raw get64(b, p);
+                    if (size < 0i64) { drop put64(@o, is (raw tlsf_free(@t, got[-1i64 - size])) : 1i64 : 0i64); }
+                    else {
+                        TlsfBlock:q = raw tlsf_alloc(@t, size, raw get64(b, p + 8i64));
+                        drop list_push(@got, q);
+                        drop put64(@o, is (q.node < 0i32) : -1i64 : q.offset);
+                    }
+                    p = p + 16i64;
+                }
+                x = t.taken_bytes;
+                // What is free in one block
+                y = is (t.blocks == 0i64) : (raw tlsf_alloc(@t, t.size, 1i64)).size : -1i64;
+            },
+            (2i64) {
+                while (p + 32i64 <= c.to) decreases (c.to - p) {
+                    FlushSpan:s = raw align_non_coherent_flush(raw get64(b, p), raw get64(b, p + 8i64), raw get64(b, p + 16i64), raw get64(b, p + 24i64));
+                    drop put64(@o, s.offset);
+                    drop put64(@o, s.size);
+                    p = p + 32i64;
+                }
+            },
+            (3i64) { while (p + 16i64 <= c.to) decreases (c.to - p) { drop put64(@o, raw align_buffer_image_granularity(raw get64(b, p), raw get64(b, p + 8i64), true)); p = p + 16i64; } },
+            (4i64) {
+                while (p + 8i64 <= c.to) decreases (c.to - p) {
+                    int64:v = raw get64(b, p);
+                    TlsfBin:f = raw tlsf_bin(v);
+                    TlsfBin:g = raw tlsf_search_bin(v);
+                    drop put64(@o, (16i64 * f.fl) + f.sl);
+                    drop put64(@o, (16i64 * g.fl) + g.sl);
+                    drop put64(@o, raw clz64(v =>! uint64));
+                    drop put64(@o, raw ctz32((v & 4294967295i64) =>! uint32));
+                    p = p + 8i64;
+                }
+            },
+            (5i64) {
+                GpuMemory:g = raw gpu_memory(c.n[1i64]);
+                List<MemoryPlace>:got = raw list_init::<MemoryPlace>(64i64);
+                int64:next = 1i64;
+                while (p + 40i64 <= c.to) decreases (c.to - p) {
+                    // A size (negative to give one back), an alignment, a type, whether it is an image, and whether it wants a piece of its own
+                    int64:size = raw get64(b, p);
+                    if (size < 0i64) {
+                        MemoryPlace:q = got[-1i64 - size];
+                        FreedPlace:f = raw free_place(@g, q.slab, q.block);
+                        drop put64(@o, is (f.ok) : f.memory : -1i64);
+                        drop put64(@o, 0i64);
+                        drop put64(@o, 0i64);
+                    } else {
+                        MemoryNeeds:needs = MemoryNeeds{ size: size, align: raw get64(b, p + 8i64), type_bits: 0i64, dedicated: (raw get64(b, p + 32i64)) != 0i64 };
+                        MemoryClass:k = is ((raw get64(b, p + 24i64)) == 0i64) : MemoryClass.Linear : MemoryClass.Optimal;
+                        MemoryPlace:q = raw find_place(@g, needs, raw get64(b, p + 16i64), k);
+                        if ((!q.ok) && (q.new_bytes > 0i64)) {
+                            int64:s = raw add_slab(@g, next, q.new_bytes, q.new_type, k, q.new_dedicated);
+                            next = next + 1i64;
+                            q = is (q.new_dedicated) : raw take_slab(@g, s) : raw find_place(@g, needs, q.new_type, k);
+                        }
+                        drop list_push(@got, q);
+                        drop put64(@o, is (q.ok) : g.slabs[q.slab].memory : -1i64);
+                        drop put64(@o, q.block.offset);
+                        drop put64(@o, is (q.ok) : g.slabs[q.slab].pool.size : 0i64);
+                    }
+                    p = p + 40i64;
+                }
+                x = next - 1i64;
+            },
+            (*) {
+                int64[32]:properties = [];
+                int64:n = 0i64;
+                while (n < c.n[1i64]) decreases (32i64 - n) { properties[n] = raw get64(b, p + (8i64 * n)); n = n + 1i64; }
+                x = raw choose_memory_type(properties[0i64...n], c.n[2i64], c.n[3i64], c.n[4i64]);
+            }
+        }
+        drop answer(x, y, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+pub func:proof_memory = int32() never fails {
+    discard(raw tlsf_bin(raw veil_any(1i64)));
+    discard(raw tlsf_search_bin(raw veil_any(2i64)));
+    discard(raw align_non_coherent_flush(raw veil_any(3i64), raw veil_any(4i64), raw veil_any(5i64), raw veil_any(6i64)));
+    discard(raw align_buffer_image_granularity(raw veil_any(7i64), raw veil_any(8i64), true));
+    discard(raw ctz32(((raw veil_any(9i64)) & 4294967295i64) =>! uint32));
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len > 1i64) {
+        drop run(raw arg(argv, 1i64));
+        exit 0i32;
+    }
+    exit raw proof_memory();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,38 @@
+mod:batch;
+
+// Many cases for one run of a test program, from a file that Program.batch in suite.py writes: for each, six numbers and
+// some bytes. The answer to each goes to standard output: four numbers and some bytes.
+pub use "../tools/files.npk".*;
+
+pub fixed int64:CASE_HEAD = 56i64;
+fixed int64:ANSWER_HEAD = 40i64;
+
+#[derive(Copy)]
+pub struct:Case = { int64[6]:n; int64:from; int64:to; };    // the bytes are file[from...to]
+
+func:int_at = int64(fixed uint8[]:file, int64:at) never fails {
+    uint64:u = 0u64;
+    int64:i = 8i64;
+    while (i > 0i64) decreases i { i = i - 1i64; u = (u << 8u64) | (file[at + i] => uint64); }
+    pass (u =>! int64);
+};
+
+pub func:case_at = Case(fixed uint8[]:file, int64:at) never fails {
+    int64:from = at + CASE_HEAD;
+    pass Case{ n: [raw int_at(file, at + 8i64), raw int_at(file, at + 16i64), raw int_at(file, at + 24i64),
+                   raw int_at(file, at + 32i64), raw int_at(file, at + 40i64), raw int_at(file, at + 48i64)],
+               from: from, to: from + (raw int_at(file, at)) };
+};
+
+pub func:answer = NIL(int64:a, int64:b, int64:c, int64:d, fixed uint8[]:bytes) never fails {
+    buffer:head = buffer_new(ANSWER_HEAD);
+    int64[5]:n = [bytes.len, a, b, c, d];
+    int64:i = 0i64;
+    while (i < ANSWER_HEAD) decreases (ANSWER_HEAD - i) {
+        head[i] = (((n[i >> 3i64] =>! uint64) >> ((8i64 * (i & 7i64)) =>! uint64)) & 255u64) =>! uint8;
+        i = i + 1i64;
+    }
+    discard(raw write_full(STDOUT, head[0i64...ANSWER_HEAD]));
+    discard(raw write_full(STDOUT, bytes));
+    pass NIL;
+};

@@ -1,0 +1,36 @@
+mod:veil;
+
+// For the NIKOS harnesses. A veil changes nothing, but NIKOS can't tell: no square leaves 3 when it is
+// divided by 7. So what it proves of a harness holds for every file, and not only for the one it names. The squares are those of large numbers:
+// of 0 and 1 alone, NIKOS knows what they leave.
+fixed int64:FAR = 1000000i64;
+
+pub func:veil_bytes = NIL(uint8[]:b) never fails {
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        if (((i + FAR) * (i + FAR)) % 7i64 == 3i64) { b[i] = (i & 255i64) =>! uint8; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// To NIKOS it is any number from least to most.
+pub func:veil_int = int64(int64:n, int64:least, int64:most) never fails {
+    int64:v = n;
+    int64:i = least;
+    while (i <= most) decreases (most - i) {
+        if (((i + FAR) * (i + FAR)) % 7i64 == 3i64) { v = i; }
+        i = i + 1i64;
+    }
+    pass v;
+};
+
+// To NIKOS it is any number at all.
+pub func:veil_any = int64(int64:n) never fails {
+    buffer:b = buffer_new(8i64);
+    drop veil_bytes(b[0i64...8i64]);
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { v = (v << 8i64) | (b[i] => int64); i = i + 1i64; }
+    pass (is (v == 0i64) : n : v);
+};

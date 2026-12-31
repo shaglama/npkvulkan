@@ -1,0 +1,625 @@
+mod:spirv_validator;
+
+// Whether a module of SPIR-V can be given to a graphics driver. The compilers in there were written for modules from good tools, and have been broken by others: with members, blocks inside of
+// blocks or numbers without an end. So here is the whole module read once, by the grammar of Khronos: every instruction has its operands, sections come in their order, every number is given to one
+// thing and is known where it is used, and nothing is larger than it may be. What types fit together is not looked at; for modules that are made here spirv-val says that in the tests.
+use "./spirv_table.npk".*;
+
+pub fixed uint32:SPIRV_MAGIC = 119734787u32;            // 0x07230203
+pub fixed uint32:SPIRV_VERSION_1_6 = 67072u32;
+pub fixed int64:SPIRV_MOST_WORDS = 1048576i64;          // 4 MiB
+pub fixed int64:SPIRV_MOST_IDS = 4194303i64;
+pub fixed int64:SPIRV_MOST_MEMBERS = 128i64;
+pub fixed int64:SPIRV_MOST_DEPTH = 64i64;               // selections and loops inside of each other
+fixed int64:HEADER_WORDS = 5i64;
+fixed int64:MOST_SIZE = 1073741824i64;                  // bytes of a type: more is as much
+
+#[derive(Copy)]
+pub enum:SpirvValError = {
+    None;
+    TooShort;                   // no header, or not as many words as it says
+    TooLong;
+    BadMagic;
+    BadVersion;
+    BadBound;
+    BadSchema;
+    BadLength;                  // an instruction of no words, or one that goes on behind the end
+    UnknownInstruction;
+    BadOperands;
+    WrongSection;
+    BadMemoryModel;             // none, or more than one
+    NoEntryPoint;
+    BadId;                      // 0, or not below the bound
+    DefinedTwice;
+    NotDefinedYet;
+    NeverDefined;
+    WrongKind;                  // a branch to something that is no block, or the like
+    BadFunction;                // blocks and functions that don't end, or begin within each other
+    TooManyMembers;
+    TooDeep;
+    NoOffset;                   // a member of a block in memory that doesn't say where it is
+    PushTooLarge;               // more push constants than the device has
+};
+
+// What a module is, when it is good: `at` is the word where it isn't.
+#[derive(Copy)]
+pub struct:SpirvReport = {
+    SpirvValError:err;
+    int64:at;
+    int64:stages;               // a bit for each execution model that has an entry point: 1 vertex, 16 fragment, 32 compute
+    int64:push_bytes;           // of the largest block of push constants
+    int64:bound;
+    bool:demotes;               // needs shaderDemoteToHelperInvocation
+    bool:scalar_blocks;         // has a block that only scalarBlockLayout allows
+};
+
+func:fault = SpirvReport(SpirvValError:e, int64:at) pure never fails {
+    pass SpirvReport{ err: e, at: at, stages: 0i64, push_bytes: 0i64, bound: 0i64, demotes: false, scalar_blocks: false };
+};
+
+fixed int64:OP_MEMORY_MODEL = 14i64;
+fixed int64:OP_ENTRY_POINT = 15i64;
+fixed int64:OP_TYPE_INT = 21i64;
+fixed int64:OP_TYPE_FLOAT = 22i64;
+fixed int64:OP_TYPE_VECTOR = 23i64;
+fixed int64:OP_TYPE_MATRIX = 24i64;
+fixed int64:OP_TYPE_ARRAY = 28i64;
+fixed int64:OP_TYPE_RUNTIME_ARRAY = 29i64;
+fixed int64:OP_TYPE_STRUCT = 30i64;
+fixed int64:OP_TYPE_POINTER = 32i64;
+fixed int64:OP_CONSTANT = 43i64;
+fixed int64:OP_SPEC_CONSTANT = 50i64;
+fixed int64:OP_FUNCTION = 54i64;
+fixed int64:OP_FUNCTION_PARAMETER = 55i64;
+fixed int64:OP_FUNCTION_END = 56i64;
+fixed int64:OP_VARIABLE = 59i64;
+fixed int64:OP_DECORATE = 71i64;
+fixed int64:OP_MEMBER_DECORATE = 72i64;
+fixed int64:OP_PHI = 245i64;
+fixed int64:OP_LOOP_MERGE = 246i64;
+fixed int64:OP_SELECTION_MERGE = 247i64;
+fixed int64:OP_LABEL = 248i64;
+fixed int64:OP_SWITCH = 251i64;
+fixed int64:OP_DEMOTE = 5380i64;
+fixed int64:DECORATION_ARRAY_STRIDE = 6i64;
+fixed int64:DECORATION_MATRIX_STRIDE = 7i64;
+fixed int64:DECORATION_OFFSET = 35i64;
+fixed int64:CLASS_UNIFORM = 2i64;
+fixed int64:CLASS_PUSH = 9i64;
+fixed int64:CLASS_STORAGE = 12i64;
+
+// The section of an instruction, in the order that they have to come: 1 capabilities, 2 extensions, 3 imports, 4 the memory model, 5 entry points, 6 execution modes, 7 names and sources,
+// 8 decorations, 9 types, constants and variables, 10 functions; 0 for those that may be nearly everywhere, and 11 for those of blocks.
+func:section_of = int64(int64:op) pure never fails {
+    pick (op) {
+        (17i64) { pass 1i64; },
+        (10i64) { pass 2i64; },
+        (11i64) { pass 3i64; },
+        (14i64) { pass 4i64; },
+        (15i64) { pass 5i64; },
+        (16i64, 331i64) { pass 6i64; },
+        (2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 330i64) { pass 7i64; },
+        (71i64, 72i64, 73i64, 74i64, 75i64, 332i64, 5632i64, 5633i64) { pass 8i64; },
+        (0i64, 8i64, 317i64) { pass 0i64; },
+        (54i64, 55i64, 56i64) { pass 10i64; },
+        (*) { pass is ((op == 1i64) || ((op >= 19i64) && (op <= 52i64)) || (op == 59i64) || (op == 322i64) || (op == 327i64) || (op == 4472i64) || (op == 5313i64) || (op == 5341i64)) : 9i64 : 11i64; }
+    }
+};
+
+func:ends_block = bool(int64:op) pure never fails { pass (((op >= 249i64) && (op <= 255i64)) || (op == 4416i64) || (op == 5294i64)); };
+
+// --- What is known while a module is read
+
+// Numbers by a key that is not 0, in a table that is never more than half full.
+struct:Notes = { List<int64>:keys; List<int64>:values; int64:count; };
+
+fixed int64:NOTE_OFFSET = 1i64;             // of a member: the structure and the member
+fixed int64:NOTE_COLUMNS = 2i64;            // how far the columns of a member are from each other
+fixed int64:NOTE_STRIDE = 3i64;             // of an array
+fixed int64:NOTE_TYPE = 4i64;               // the size of a type, its alignment, and whether every member has an offset
+fixed int64:NOTE_END = 5i64;                // where the function ends that begins there
+
+func:notes = Notes() never fails {
+    Notes:n = Notes{ keys: raw list_init::<int64>(64i64), values: raw list_init::<int64>(64i64), count: 0i64 };
+    while (n.keys.count < 64i64) decreases (64i64 - n.keys.count) { drop list_push(@n.keys, 0i64); drop list_push(@n.values, 0i64); }
+    pass n;
+};
+
+func:note_key = int64(int64:kind, int64:id, int64:member) pure never fails { pass (kind << 56i64) | ((id & 4294967295i64) << 24i64) | (member & 16777215i64); };
+
+// Where a key is, or would be, in a table whose size is a power of two.
+func:note_place = int64(fixed int64[]:keys, int64:key) never fails {
+    int64:mask = keys.len - 1i64;
+    uint64:h = (key =>! uint64) *% 7046029254386353131u64;
+    int64:i = ((h >> 20u64) =>! int64) & mask;
+    int64:left = keys.len;
+    while ((keys[i] != 0i64) && (keys[i] != key) && (left > 0i64)) decreases left { i = (i + 1i64) & mask; left = left - 1i64; }
+    pass i;
+};
+
+func:write_note = NIL(Notes->:n, int64:key, int64:value) never fails {
+    if (2i64 * (n.count + 1i64) > n.keys.count) {
+        int64:size = 2i64 * n.keys.count;
+        List<int64>:keys = raw list_init::<int64>(size);
+        List<int64>:values = raw list_init::<int64>(size);
+        while (keys.count < size) decreases (size - keys.count) { drop list_push(@keys, 0i64); drop list_push(@values, 0i64); }
+        int64:i = 0i64;
+        while (i < n.keys.count) decreases (n.keys.count - i) {
+            if (n.keys[i] != 0i64) {
+                int64:to = raw note_place(keys[0i64...size], n.keys[i]);
+                keys[to] = n.keys[i];
+                values[to] = n.values[i];
+            }
+            i = i + 1i64;
+        }
+        n.keys = move(keys);
+        n.values = move(values);
+    }
+    int64:at = raw note_place(n.keys[0i64...n.keys.count], key);
+    if (n.keys[at] == 0i64) { n.count = n.count + 1i64; }
+    n.keys[at] = key;
+    n.values[at] = value;
+    pass NIL;
+};
+
+// What was noted last, or -1.
+func:read_note = int64(Notes->:n, int64:key) never fails {
+    int64:at = raw note_place(n.keys[0i64...n.keys.count], key);
+    pass (is (n.keys[at] == key) : n.values[at] : -1i64);
+};
+
+struct:SpirvReader = {
+    List<int32>:defined;            // where each number is defined, or 0
+    List<int32>:awaited;            // pairs of a number that was not defined yet and the function that it was used in, with a third for what it has to be
+    Notes:notes;
+    int64:bound;
+    int64:depth;
+    int32[64]:merges;
+    int64:function_number;
+};
+
+fixed int32:ANY = 0i32;
+fixed int32:A_LABEL = 1i32;
+fixed int32:A_FUNCTION = 2i32;
+
+func:put3 = NIL(List<int32>->:l, int64:a, int64:b, int64:c) never fails {
+    drop list_push(l, a =>! int32);
+    drop list_push(l, b =>! int32);
+    drop list_push(l, c =>! int32);
+    pass NIL;
+};
+
+#[derive(Copy)]
+struct:TypeSize = {
+    bool:known;
+    int64:size;
+    int64:align;                    // by the scalar layout
+    int64:base;                     // by std430
+    bool:placed;                    // every member says where it is
+    bool:scalar;                    // something in it is where std430 doesn't allow it
+};
+
+func:size_of = TypeSize(SpirvReader->:r, int64:id) never fails {
+    int64:v = raw read_note(@r.notes, raw note_key(NOTE_TYPE, id, 0i64));
+    if (v < 0i64) { pass TypeSize{ known: false, size: 0i64, align: 1i64, base: 1i64, placed: true, scalar: false }; }
+    pass TypeSize{ known: true, size: v >> 16i64, align: (v >> 9i64) & 127i64, base: (v >> 2i64) & 127i64, placed: (v & 1i64) == 1i64, scalar: (v & 2i64) == 2i64 };
+};
+
+func:add_type = NIL(SpirvReader->:r, int64:id, TypeSize:t) never fails {
+    int64:s = raw smaller(t.size, MOST_SIZE);
+    int64:flags = (is (t.placed) : 1i64 : 0i64) | (is (t.scalar) : 2i64 : 0i64);
+    drop write_note(@r.notes, raw note_key(NOTE_TYPE, id, 0i64), (s << 16i64) | ((raw smaller(t.align, 64i64)) << 9i64) | ((raw smaller(t.base, 64i64)) << 2i64) | flags);
+    pass NIL;
+};
+
+func:is_id = bool(SpirvReader->:r, int64:id) never fails { pass ((id > 0i64) && (id < r.bound)); };
+
+func:use_id = SpirvValError(SpirvReader->:r, int64:id) never fails {
+    if (!(raw is_id(r, id))) { pass SpirvValError.BadId; }
+    pass (is (r.defined[id] == 0i32) : SpirvValError.NotDefinedYet : SpirvValError.None);
+};
+
+func:use_later = SpirvValError(SpirvReader->:r, int64:id, int32:kind) never fails {
+    if (!(raw is_id(r, id))) { pass SpirvValError.BadId; }
+    if ((r.defined[id] == 0i32) || (kind != ANY)) { drop put3(@r.awaited, id, r.function_number, kind => int64); }
+    pass SpirvValError.None;
+};
+
+// How many words a string has, which ends with a 0 byte, or -1.
+func:string_words = int64(fixed uint32[]:w) never fails {
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) {
+        uint32:v = w[i];
+        if (((v & 255u32) == 0u32) || ((v & 65280u32) == 0u32) || ((v & 16711680u32) == 0u32) || ((v & 4278190080u32) == 0u32)) { pass i + 1i64; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+
+func:count_bits = int64(uint32:v) pure never fails {
+    int64:n = 0i64;
+    uint32:x = v;
+    int64:i = 0i64;
+    while (i < 32i64) decreases (32i64 - i) { n = n + ((x & 1u32) => int64); x = x >> 1u32; i = i + 1i64; }
+    pass n;
+};
+
+// Reads the operands of an instruction by its shape. `w` are the words behind the type and the result.
+func:read_operands = SpirvValError(SpirvReader->:r, int64:op, int64:shape, fixed uint32[]:w, bool:wide) never fails {
+    int64:p = 0i64;
+    int64:s = shape & 1152921504606846975i64;           // without the two flags
+    int32:kind = is ((op == OP_LOOP_MERGE) || (op == OP_SELECTION_MERGE) || (op == 249i64) || (op == 250i64) || (op == OP_SWITCH)) : A_LABEL : (is ((op == 57i64) || (op == OP_ENTRY_POINT)) : A_FUNCTION : ANY);
+    int64:n = 0i64;
+    int64:left = 32i64;                                 // two shapes of 15 at most
+    while ((s != 0i64) && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        int64:code = s & 15i64;
+        s = s >> 4i64;
+        SpirvValError:e = SpirvValError.None;
+        bool:rest = false;                              // one that takes all that is left
+        pick (code) {
+            (OPERAND_ID, OPERAND_LATER, OPERAND_WORD) {
+                if (p >= w.len) { pass SpirvValError.BadOperands; }
+                if (code == OPERAND_ID) { e = raw use_id(r, w[p] => int64); }
+                if (code == OPERAND_LATER) { e = raw use_later(r, w[p] => int64, kind); }
+                p = p + 1i64;
+            },
+            (OPERAND_STRING) {
+                int64:k = raw string_words(w[p...w.len]);
+                if (k < 0i64) { pass SpirvValError.BadOperands; }
+                p = p + k;
+            },
+            (OPERAND_IMAGE, OPERAND_MEMORY) {
+                if (p < w.len) {
+                    uint32:mask = w[p];
+                    p = p + 1i64;
+                    if (code == OPERAND_IMAGE) {
+                        // Bias, Lod, Grad (two), ConstOffset, Offset, ConstOffsets, Sample, MinLod, and two scopes; Offsets
+                        int64:k = (raw count_bits(mask & 1023u32)) + (raw count_bits(mask & 4u32)) + (raw count_bits(mask & 65536u32));
+                        while (k > 0i64) decreases k {
+                            if (p >= w.len) { pass SpirvValError.BadOperands; }
+                            e = raw use_id(r, w[p] => int64);
+                            if (e != SpirvValError.None) { pass e; }
+                            p = p + 1i64;
+                            k = k - 1i64;
+                        }
+                    } else {
+                        if ((mask & 2u32) != 0u32) { p = p + 1i64; }                // the alignment
+                        int64:k = raw count_bits(mask & 24u32);
+                        while (k > 0i64) decreases k {
+                            if (p >= w.len) { pass SpirvValError.BadOperands; }
+                            e = raw use_id(r, w[p] => int64);
+                            if (e != SpirvValError.None) { pass e; }
+                            p = p + 1i64;
+                            k = k - 1i64;
+                        }
+                        if (p > w.len) { pass SpirvValError.BadOperands; }
+                    }
+                }
+            },
+            (OPERAND_MAYBE_ID) { if (p < w.len) { e = raw use_id(r, w[p] => int64); p = p + 1i64; } },
+            (OPERAND_MAYBE_WORD) { if (p < w.len) { p = p + 1i64; } },
+            (OPERAND_IDS, OPERAND_LATERS) {
+                while ((p < w.len) && (e == SpirvValError.None)) decreases (w.len - p) {
+                    if (code == OPERAND_IDS) { e = raw use_id(r, w[p] => int64); } else { e = raw use_later(r, w[p] => int64, ANY); }
+                    p = p + 1i64;
+                }
+                rest = true;
+            },
+            (OPERAND_NUMBERS) {
+                if (w.len - p != (is (wide) : 2i64 : 1i64)) { pass SpirvValError.BadOperands; }
+                p = w.len;
+                rest = true;
+            },
+            (OPERAND_SWITCH, OPERAND_PHI) {
+                int64:step = is ((code == OPERAND_SWITCH) && wide) : 3i64 : 2i64;
+                if ((w.len - p) % step != 0i64) { pass SpirvValError.BadOperands; }
+                while ((p < w.len) && (e == SpirvValError.None)) decreases (w.len - p) {
+                    if (code == OPERAND_PHI) { e = raw use_later(r, w[p] => int64, ANY); }
+                    if (e == SpirvValError.None) { e = raw use_later(r, w[p + step - 1i64] => int64, A_LABEL); }
+                    p = p + step;
+                }
+                rest = true;
+            },
+            (OPERAND_SPEC) {
+                // An instruction within one: the same operands as if it were alone
+                if (p >= w.len) { pass SpirvValError.BadOperands; }
+                int64:inner = raw spirv_shape(w[p] => int64);
+                p = p + 1i64;
+                if ((inner < 0i64) || ((inner & SHAPE_HAS_RESULT) == 0i64)) { pass SpirvValError.BadOperands; }
+                s = inner & 1152921504606846975i64;
+                n = n + 1i64;
+                if (n > 1i64) { pass SpirvValError.BadOperands; }
+            },
+            (*) { p = w.len; rest = true; }             // words
+        }
+        if (e != SpirvValError.None) { pass e; }
+        if (rest) { break; }
+    }
+    pass (is (p == w.len) : SpirvValError.None : SpirvValError.BadOperands);
+};
+
+// The value of a constant of 32 bits, or -1.
+func:constant_value = int64(SpirvReader->:r, fixed uint32[]:words, int64:id) never fails {
+    if (!(raw is_id(r, id))) { pass -1i64; }
+    int64:at = r.defined[id] => int64;
+    if ((at == 0i64) || (at + 3i64 >= words.len)) { pass -1i64; }
+    int64:op = (words[at] & 65535u32) => int64;
+    if ((op != OP_CONSTANT) && (op != OP_SPEC_CONSTANT)) { pass -1i64; }
+    pass (words[at + 3i64] => int64);
+};
+
+func:round_up = int64(int64:v, int64:to) pure never fails { pass (is (to <= 1i64) : v : ((v + to - 1i64) / to) * to); };
+
+// Notes the size of a type, by the scalar layout or by what its decorations say.
+func:read_type = SpirvValError(SpirvReader->:r, fixed uint32[]:words, int64:at, int64:op, int64:len) never fails {
+    if (len < 2i64) { pass SpirvValError.None; }
+    int64:id = words[at + 1i64] => int64;
+    TypeSize:v = TypeSize{ known: true, size: 0i64, align: 1i64, base: 1i64, placed: true, scalar: false };
+    pick (op) {
+        (OP_TYPE_INT, OP_TYPE_FLOAT) {
+            if (len < 3i64) { pass SpirvValError.BadOperands; }
+            int64:b = (words[at + 2i64] => int64) / 8i64;
+            if ((b < 1i64) || (b > 8i64)) { pass SpirvValError.BadOperands; }
+            v.size = b;
+            v.align = b;
+            v.base = b;
+            drop add_type(r, id, v);
+        },
+        (OP_TYPE_VECTOR, OP_TYPE_MATRIX) {
+            if (len < 4i64) { pass SpirvValError.BadOperands; }
+            TypeSize:t = raw size_of(r, words[at + 2i64] => int64);
+            int64:n = words[at + 3i64] => int64;
+            if ((n < 2i64) || (n > 16i64)) { pass SpirvValError.BadOperands; }
+            if (t.known) {
+                v.size = t.size * n;
+                v.align = t.align;
+                // Two of something are aligned as both, and three as four. A matrix is as an array of its columns
+                v.base = is (op == OP_TYPE_MATRIX) : t.base : t.base * (is (n == 2i64) : 2i64 : 4i64);
+                drop add_type(r, id, v);
+            }
+        },
+        (OP_TYPE_ARRAY, OP_TYPE_RUNTIME_ARRAY) {
+            if (len < 3i64) { pass SpirvValError.BadOperands; }
+            TypeSize:t = raw size_of(r, words[at + 2i64] => int64);
+            int64:said = raw read_note(@r.notes, raw note_key(NOTE_STRIDE, id, 0i64));
+            int64:stride = is (said < 0i64) : raw round_up(t.size, t.align) : raw smaller(said, MOST_SIZE);
+            int64:n = 0i64;
+            if (op == OP_TYPE_ARRAY) {
+                if (len < 4i64) { pass SpirvValError.BadOperands; }
+                n = raw constant_value(r, words, words[at + 3i64] => int64);
+                if (n < 0i64) { n = 1i64; }             // one that is only known when the pipeline is made
+            }
+            if (t.known) {
+                v = t;
+                v.size = is ((n > 0i64) && (stride > MOST_SIZE / n)) : MOST_SIZE : stride * n;
+                if ((said >= 0i64) && (stride % t.base != 0i64)) { v.scalar = true; }
+                drop add_type(r, id, v);
+            }
+        },
+        (OP_TYPE_STRUCT) {
+            int64:members = len - 2i64;
+            if (members > SPIRV_MOST_MEMBERS) { pass SpirvValError.TooManyMembers; }
+            int64:i = 0i64;
+            while (i < members) decreases (members - i) {
+                TypeSize:t = raw size_of(r, words[at + 2i64 + i] => int64);
+                int64:offset = raw read_note(@r.notes, raw note_key(NOTE_OFFSET, id, i));
+                int64:bytes = t.size;
+                int64:columns = raw read_note(@r.notes, raw note_key(NOTE_COLUMNS, id, i));
+                if (columns > 0i64) {
+                    bytes = raw larger(bytes, 4i64 * (raw smaller(columns, MOST_SIZE / 4i64)));
+                    if (columns % t.base != 0i64) { v.scalar = true; }
+                }
+                if (offset < 0i64) { v.placed = false; offset = raw round_up(v.size, t.align); }
+                else if (offset % t.base != 0i64) { v.scalar = true; }
+                if (!t.placed) { v.placed = false; }
+                if (t.scalar) { v.scalar = true; }
+                v.size = raw larger(v.size, raw smaller(offset + bytes, MOST_SIZE));
+                v.align = raw larger(v.align, t.align);
+                v.base = raw larger(v.base, t.base);
+                i = i + 1i64;
+            }
+            drop add_type(r, id, v);
+        },
+        (*) { }
+    }
+    pass SpirvValError.None;
+};
+
+func:larger = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+func:smaller = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+
+// The type that a pointer points to, without arrays around it.
+func:block_behind = int64(SpirvReader->:r, fixed uint32[]:words, int64:pointer) never fails {
+    if (!(raw is_id(r, pointer))) { pass 0i64; }
+    int64:at = r.defined[pointer] => int64;
+    if ((at == 0i64) || (at + 3i64 >= words.len)) { pass 0i64; }
+    if (((words[at] & 65535u32) => int64) != OP_TYPE_POINTER) { pass 0i64; }
+    int64:id = words[at + 3i64] => int64;
+    int64:n = 0i64;
+    while (n < 4i64) decreases (4i64 - n) {
+        if (!(raw is_id(r, id))) { pass 0i64; }
+        int64:t = r.defined[id] => int64;
+        if ((t == 0i64) || (t + 2i64 >= words.len)) { pass id; }
+        int64:op = (words[t] & 65535u32) => int64;
+        if ((op != OP_TYPE_ARRAY) && (op != OP_TYPE_RUNTIME_ARRAY)) { pass id; }
+        id = words[t + 2i64] => int64;
+        n = n + 1i64;
+    }
+    pass id;
+};
+
+func:zeros = NIL(List<int32>->:l, int64:n) never fails {
+    while (l.count < n) decreases (n - l.count) { drop list_push(l, 0i32); }
+    pass NIL;
+};
+
+// Reads a whole module. `most_push` is how many bytes of push constants the device has.
+pub func:validate_spirv_module = SpirvReport(fixed uint32[]:words, int64:most_push) never fails {
+    if (words.len < HEADER_WORDS) { pass (raw fault(SpirvValError.TooShort, 0i64)); }
+    if (words.len > SPIRV_MOST_WORDS) { pass (raw fault(SpirvValError.TooLong, 0i64)); }
+    if (words[0i64] != SPIRV_MAGIC) { pass (raw fault(SpirvValError.BadMagic, 0i64)); }
+    uint32:version = words[1i64];
+    if ((version < 65536u32) || (version > SPIRV_VERSION_1_6) || ((version & 4278190335u32) != 0u32)) { pass (raw fault(SpirvValError.BadVersion, 1i64)); }
+    int64:bound = words[3i64] => int64;
+    if ((bound < 2i64) || (bound > SPIRV_MOST_IDS)) { pass (raw fault(SpirvValError.BadBound, 3i64)); }
+    if (words[4i64] != 0u32) { pass (raw fault(SpirvValError.BadSchema, 4i64)); }
+    SpirvReader:r = SpirvReader{ defined: raw list_init::<int32>(bound), awaited: raw list_init::<int32>(64i64), notes: raw notes(), bound: bound, depth: 0i64, merges: [], function_number: 0i64 };
+    drop zeros(@r.defined, bound);
+    SpirvReport:good = raw fault(SpirvValError.None, 0i64);
+    good.bound = bound;
+    int64:section = 1i64;
+    int64:models = 0i64;
+    bool:in_function = false;
+    bool:in_block = false;
+    bool:at_start = false;                  // of a block, where OpPhi may be
+    bool:after_merge = false;
+    bool:has_body = false;
+    int64:at = HEADER_WORDS;
+    while (at < words.len) decreases (words.len - at) {
+        uint32:first = words[at];
+        int64:len = (first >> 16u32) => int64;
+        int64:op = (first & 65535u32) => int64;
+        if ((len < 1i64) || (len > words.len - at)) { pass (raw fault(SpirvValError.BadLength, at)); }
+        int64:shape = raw spirv_shape(op);
+        if (shape < 0i64) { pass (raw fault(SpirvValError.UnknownInstruction, at)); }
+        // --- Sections and functions
+        int64:here = raw section_of(op);
+        if (in_function) {
+            if ((here > 0i64) && (here < 9i64)) { pass (raw fault(SpirvValError.WrongSection, at)); }
+            if ((here == 9i64) && (op != 1i64) && (op != OP_VARIABLE)) { pass (raw fault(SpirvValError.WrongSection, at)); }
+            if (op == OP_FUNCTION) { pass (raw fault(SpirvValError.BadFunction, at)); }
+            if (op == OP_FUNCTION_PARAMETER) { if (has_body) { pass (raw fault(SpirvValError.BadFunction, at)); } }
+            else if (op == OP_FUNCTION_END) {
+                if (in_block || (!has_body)) { pass (raw fault(SpirvValError.BadFunction, at)); }
+                in_function = false;
+                r.depth = 0i64;
+                drop write_note(@r.notes, raw note_key(NOTE_END, r.function_number, 0i64), at);
+            }
+            else if (op == OP_LABEL) {
+                if (in_block) { pass (raw fault(SpirvValError.BadFunction, at)); }
+                in_block = true;
+                has_body = true;
+            }
+            else if (here != 0i64) {
+                if (!in_block) { pass (raw fault(SpirvValError.BadFunction, at)); }
+                if ((op == OP_PHI) && (!at_start)) { pass (raw fault(SpirvValError.BadFunction, at)); }
+                if (after_merge && (!(raw ends_block(op)))) { pass (raw fault(SpirvValError.BadFunction, at)); }
+                if (raw ends_block(op)) { in_block = false; }
+            }
+            if (here != 0i64) {
+                at_start = ((op == OP_LABEL) || ((op == OP_PHI) && at_start));
+                after_merge = ((op == OP_LOOP_MERGE) || (op == OP_SELECTION_MERGE));
+            }
+        } else {
+            if (here == 11i64) { pass (raw fault(SpirvValError.WrongSection, at)); }
+            if (here > 0i64) {
+                if (here < section) { pass (raw fault(SpirvValError.WrongSection, at)); }
+                section = here;
+            }
+            if (here == 10i64) {
+                if (op != OP_FUNCTION) { pass (raw fault(SpirvValError.BadFunction, at)); }
+                in_function = true;
+                in_block = false;
+                has_body = false;
+                after_merge = false;
+                r.function_number = at;
+            }
+        }
+        if (op == OP_MEMORY_MODEL) { models = models + 1i64; }
+        // --- The type and the result
+        int64:p = at + 1i64;
+        int64:type = 0i64;
+        if ((shape & SHAPE_HAS_TYPE) != 0i64) {
+            if (p >= at + len) { pass (raw fault(SpirvValError.BadOperands, at)); }
+            type = words[p] => int64;
+            SpirvValError:e = raw use_id(@r, type);
+            if (e != SpirvValError.None) { pass (raw fault(e, at)); }
+            p = p + 1i64;
+        }
+        int64:result_id = 0i64;
+        if ((shape & SHAPE_HAS_RESULT) != 0i64) {
+            if (p >= at + len) { pass (raw fault(SpirvValError.BadOperands, at)); }
+            result_id = words[p] => int64;
+            if (!(raw is_id(@r, result_id))) { pass (raw fault(SpirvValError.BadId, at)); }
+            if (r.defined[result_id] != 0i32) { pass (raw fault(SpirvValError.DefinedTwice, at)); }
+            p = p + 1i64;
+        }
+        // --- What depends on how wide a number is
+        bool:wide = false;
+        if ((op == OP_CONSTANT) || (op == OP_SPEC_CONSTANT)) { wide = ((raw size_of(@r, type)).size == 8i64); }
+        if ((op == OP_SWITCH) && (p < at + len)) {
+            int64:selector = words[p] => int64;
+            if (raw is_id(@r, selector)) {
+                int64:d = r.defined[selector] => int64;
+                if ((d > 0i64) && (d + 1i64 < words.len)) { wide = ((raw size_of(@r, words[d + 1i64] => int64)).size == 8i64); }
+            }
+        }
+        if ((op == OP_TYPE_STRUCT) && (len - 2i64 > SPIRV_MOST_MEMBERS)) { pass (raw fault(SpirvValError.TooManyMembers, at)); }
+        SpirvValError:e = raw read_operands(@r, op, shape, words[p...(at + len)], wide);
+        if (e != SpirvValError.None) { pass (raw fault(e, at)); }
+        if (result_id > 0i64) { r.defined[result_id] = at =>! int32; }
+        // --- What is kept
+        pick (op) {
+            (OP_ENTRY_POINT) { good.stages = good.stages | (1i64 << (raw smaller(words[at + 1i64] => int64, 62i64))); },
+            (OP_DEMOTE) { good.demotes = true; },
+            (OP_DECORATE) {
+                if (((words[at + 2i64] => int64) == DECORATION_ARRAY_STRIDE) && (len > 3i64)) {
+                    drop write_note(@r.notes, raw note_key(NOTE_STRIDE, words[at + 1i64] => int64, 0i64), raw smaller(words[at + 3i64] => int64, MOST_SIZE));
+                }
+            },
+            (OP_MEMBER_DECORATE) {
+                // Members that there can't be are of no interest
+                int64:d = words[at + 3i64] => int64;
+                int64:member = words[at + 2i64] => int64;
+                if ((member < SPIRV_MOST_MEMBERS) && (len > 4i64) && ((d == DECORATION_OFFSET) || (d == DECORATION_MATRIX_STRIDE))) {
+                    drop write_note(@r.notes, raw note_key(is (d == DECORATION_OFFSET) : NOTE_OFFSET : NOTE_COLUMNS, words[at + 1i64] => int64, member), raw smaller(words[at + 4i64] => int64, MOST_SIZE));
+                }
+            },
+            (OP_VARIABLE) {
+                int64:class = words[at + 3i64] => int64;
+                if ((class == CLASS_UNIFORM) || (class == CLASS_PUSH) || (class == CLASS_STORAGE)) {
+                    TypeSize:t = raw size_of(@r, raw block_behind(@r, words, type));
+                    if (t.known && (!t.placed)) { pass (raw fault(SpirvValError.NoOffset, at)); }
+                    if (t.scalar) { good.scalar_blocks = true; }
+                    if (class == CLASS_PUSH) {
+                        if (t.size > good.push_bytes) { good.push_bytes = t.size; }
+                        if (t.size > most_push) { pass (raw fault(SpirvValError.PushTooLarge, at)); }
+                    }
+                }
+            },
+            (OP_LABEL) {
+                // The end of selections and loops
+                int64:k = 0i64;
+                while (k < r.depth) decreases (64i64 - k) {
+                    if ((r.merges[k] => int64) == result_id) { r.depth = k; break; }
+                    k = k + 1i64;
+                }
+            },
+            (OP_LOOP_MERGE, OP_SELECTION_MERGE) {
+                if (r.depth >= SPIRV_MOST_DEPTH) { pass (raw fault(SpirvValError.TooDeep, at)); }
+                r.merges[r.depth] = words[at + 1i64] =>! int32;
+                r.depth = r.depth + 1i64;
+            },
+            (*) { if ((op >= OP_TYPE_INT) && (op <= OP_TYPE_STRUCT)) { e = raw read_type(@r, words, at, op, len); if (e != SpirvValError.None) { pass (raw fault(e, at)); } } }
+        }
+        at = at + len;
+    }
+    if (in_function) { pass (raw fault(SpirvValError.BadFunction, words.len)); }
+    if (models != 1i64) { pass (raw fault(SpirvValError.BadMemoryModel, words.len)); }
+    if (good.stages == 0i64) { pass (raw fault(SpirvValError.NoEntryPoint, words.len)); }
+    // What was used before it was there
+    int64:i = 0i64;
+    while (i + 3i64 <= r.awaited.count) decreases (r.awaited.count - i) {
+        int64:id = r.awaited[i] => int64;
+        int64:from = r.awaited[i + 1i64] => int64;
+        int32:kind = r.awaited[i + 2i64];
+        int64:d = r.defined[id] => int64;
+        if (d == 0i64) { pass (raw fault(SpirvValError.NeverDefined, from)); }
+        int64:op = (words[d] & 65535u32) => int64;
+        if ((kind == A_LABEL) && ((op != OP_LABEL) || (d < from) || (d > (raw read_note(@r.notes, raw note_key(NOTE_END, from, 0i64)))))) { pass (raw fault(SpirvValError.WrongKind, from)); }
+        if ((kind == A_FUNCTION) && (op != OP_FUNCTION)) { pass (raw fault(SpirvValError.WrongKind, d)); }
+        i = i + 3i64;
+    }
+    pass good;
+};

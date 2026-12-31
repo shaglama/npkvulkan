@@ -1,0 +1,347 @@
+mod:cmd_stream;
+
+// Writes the commands of a frame down, in words of this program's own memory. Nothing is said to the driver before all of them are there: then they go over in one call. What makes no sense, like
+// drawing outside of a rendering, is not written; the encoder says so at the end, and the driver never gets to see it.
+use "../contracts/types_limits.npk".{is_depth_format};
+use "../contracts/wire_opcodes.npk".*;
+
+#[derive(Copy)]
+pub enum:EncodeFault = {
+    None;
+    Full;                       // more than one call can carry
+    InRendering;                // something that has to be outside of a rendering, like a copy
+    NotInRendering;
+    NoPipeline;                 // something is drawn or bound without one
+    BadValue;                   // a size, a place or a number that can't be
+};
+
+pub struct:CmdEncoder = {
+    List<int64>:words;
+    int64:commands;
+    int64:begins;               // where the last command begins
+    bool:rendering;
+    int64:pipeline;             // that is bound, or 0
+    EncodeFault:fault;          // the first one
+    int64:fault_at;             // the command that had it
+};
+
+pub func:cmd_encoder = CmdEncoder() never fails {
+    pass CmdEncoder{ words: raw list_init::<int64>(200i64), commands: 0i64, begins: 0i64, rendering: false, pipeline: 0i64, fault: EncodeFault.None, fault_at: 0i64 };
+};
+
+// Begins anew. Its memory is used again.
+pub func:reset_encoder = NIL(CmdEncoder->:e) never fails {
+    drop list_clear(@e.words);
+    e.commands = 0i64;
+    e.begins = 0i64;
+    e.rendering = false;
+    e.pipeline = 0i64;
+    e.fault = EncodeFault.None;
+    e.fault_at = 0i64;
+    pass NIL;
+};
+
+func:refuse = NIL(CmdEncoder->:e, EncodeFault:f) never fails {
+    if (e.fault == EncodeFault.None) {
+        e.fault = f;
+        e.fault_at = e.commands;
+    }
+    pass NIL;
+};
+
+// Begins a command with so many fields. False when there is no room for it.
+pub func:begin_cmd = bool(CmdEncoder->:e, int64:op, int64:fields) never fails {
+    if ((fields < 0i64) || (8i64 * (e.words.count + 1i64 + fields) > MOST_BATCH_BYTES)) {
+        drop refuse(e, EncodeFault.Full);
+        pass false;
+    }
+    e.begins = e.words.count;
+    e.commands = e.commands + 1i64;
+    drop list_push(@e.words, op | ((2i64 * (1i64 + fields)) << 32i64));
+    pass true;
+};
+pub func:put = NIL(CmdEncoder->:e, int64:v) never fails { drop list_push(@e.words, v); pass NIL; };
+
+func:outside = bool(CmdEncoder->:e) never fails { if (e.rendering) { drop refuse(e, EncodeFault.InRendering); pass false; } pass true; };
+func:inside = bool(CmdEncoder->:e) never fails { if (!e.rendering) { drop refuse(e, EncodeFault.NotInRendering); pass false; } pass true; };
+func:needs = bool(CmdEncoder->:e, bool:good) never fails { if (!good) { drop refuse(e, EncodeFault.BadValue); } pass good; };
+
+// A number of 32 bits, as it is in a word of a command.
+func:is_word = bool(int64:v) pure never fails { pass ((v >= 0i64) && (v <= 4294967295i64)); };
+func:is_place = bool(int64:v) pure never fails { pass ((v >= 0i64) && (v <= 1099511627776i64)); };
+
+// --- Renderings
+
+// An image that is drawn into: what happens with what is in it, and four numbers of 32 bits in floating point that it is cleared to.
+#[derive(Copy)]
+pub struct:ColorTarget = { int64:image; int64:what; uint32[4]:clear; };
+#[derive(Copy)]
+pub struct:DepthTarget = { int64:image; int64:what; uint32:clear; };          // image 0 for none
+pub fixed DepthTarget:NO_DEPTH = DepthTarget{ image: 0i64, what: RENDER_ANYTHING, clear: 0u32 };
+
+func:pair = int64(uint32:a, uint32:b) pure never fails { pass (((b => uint64) << 32u64) | (a => uint64)) =>! int64; };
+
+pub func:cmd_begin_rendering = NIL(CmdEncoder->:e, int64:x, int64:y, int64:width, int64:height, fixed ColorTarget[]:colors, DepthTarget:depth) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    bool:good = ((x >= 0i64) && (y >= 0i64) && (width >= 1i64) && (height >= 1i64) && (x <= 65535i64) && (y <= 65535i64) && (width <= 65535i64) && (height <= 65535i64) && (colors.len <= MOST_COLORS)
+                 && ((colors.len > 0i64) || (depth.image != 0i64)));
+    if (!(raw needs(e, good))) { pass NIL; }
+    if (!(raw begin_cmd(e, OP_BEGIN_RENDERING, 8i64 + (4i64 * colors.len)))) { pass NIL; }
+    drop put(e, x);
+    drop put(e, y);
+    drop put(e, width);
+    drop put(e, height);
+    drop put(e, colors.len);
+    drop put(e, depth.image);
+    drop put(e, depth.what);
+    drop put(e, depth.clear => int64);
+    int64:i = 0i64;
+    while (i < colors.len) decreases (colors.len - i) {
+        ColorTarget:c = colors[i];
+        drop put(e, c.image);
+        drop put(e, c.what);
+        drop put(e, raw pair(c.clear[0i64], c.clear[1i64]));
+        drop put(e, raw pair(c.clear[2i64], c.clear[3i64]));
+        i = i + 1i64;
+    }
+    e.rendering = true;
+    pass NIL;
+};
+
+pub func:cmd_end_rendering = NIL(CmdEncoder->:e) never fails {
+    if (!(raw inside(e))) { pass NIL; }
+    if (raw begin_cmd(e, OP_END_RENDERING, 0i64)) { e.rendering = false; }
+    pass NIL;
+};
+
+// Where -1 to 1 are on the image, and which pixels may be drawn to, both in whole pixels.
+pub func:cmd_viewport = NIL(CmdEncoder->:e, int64:x, int64:y, int64:width, int64:height, int64:clip_x, int64:clip_y, int64:clip_width, int64:clip_height) never fails {
+    if (!(raw inside(e))) { pass NIL; }
+    bool:good = ((x >= -32768i64) && (x <= 32767i64) && (y >= -32768i64) && (y <= 32767i64) && (width >= 1i64) && (width <= 16384i64) && (height >= 1i64) && (height <= 16384i64) && (clip_x >= 0i64)
+                 && (clip_y >= 0i64) && (clip_width >= 0i64) && (clip_height >= 0i64) && (clip_x + clip_width <= 65535i64) && (clip_y + clip_height <= 65535i64));
+    if (!(raw needs(e, good))) { pass NIL; }
+    if (!(raw begin_cmd(e, OP_VIEWPORT, 8i64))) { pass NIL; }
+    int64[8]:v = [x, y, width, height, clip_x, clip_y, clip_width, clip_height];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop put(e, v[i]); i = i + 1i64; }
+    pass NIL;
+};
+
+// --- What is drawn with
+
+pub func:cmd_bind_pipeline = NIL(CmdEncoder->:e, int64:pipeline) never fails {
+    if (!(raw needs(e, pipeline != 0i64))) { pass NIL; }
+    if (raw begin_cmd(e, OP_BIND_PIPELINE, 1i64)) {
+        drop put(e, pipeline);
+        e.pipeline = pipeline;
+    }
+    pass NIL;
+};
+
+func:has_pipeline = bool(CmdEncoder->:e) never fails { if (e.pipeline == 0i64) { drop refuse(e, EncodeFault.NoPipeline); pass false; } pass true; };
+
+// `bytes` go to the place `offset` of the push constants. Both are multiples of 4.
+pub func:cmd_push_constants = NIL(CmdEncoder->:e, int64:offset, fixed uint8[]:bytes) never fails {
+    if (!(raw has_pipeline(e))) { pass NIL; }
+    bool:good = ((offset >= 0i64) && (bytes.len >= 4i64) && (bytes.len <= MOST_PUSH_BYTES) && (offset <= MOST_PUSH_BYTES - bytes.len) && ((offset & 3i64) == 0i64) && ((bytes.len & 3i64) == 0i64));
+    if (!(raw needs(e, good))) { pass NIL; }
+    int64:n = (bytes.len + 7i64) >> 3i64;
+    if (!(raw begin_cmd(e, OP_PUSH_CONSTANTS, 2i64 + n))) { pass NIL; }
+    drop put(e, offset);
+    drop put(e, bytes.len);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint64:w = 0u64;
+        int64:k = 8i64;
+        while (k > 0i64) decreases k { k = k - 1i64; w = (w << 8u64) | (is ((8i64 * i) + k < bytes.len) : bytes[(8i64 * i) + k] => uint64 : 0u64); }
+        drop put(e, w =>! int64);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Something that a shader reads or writes: a part of a buffer, or an image, with a sampler where the type wants one.
+#[derive(Copy)]
+pub struct:PushedDescriptor = { int64:binding; int64:type; int64:thing; int64:offset; int64:bytes; int64:sampler; };
+
+pub func:cmd_push_descriptors = NIL(CmdEncoder->:e, fixed PushedDescriptor[]:all) never fails {
+    if (!(raw has_pipeline(e))) { pass NIL; }
+    if (!(raw needs(e, (all.len >= 1i64) && (all.len <= MOST_PUSHED)))) { pass NIL; }
+    int64:i = 0i64;
+    while (i < all.len) decreases (all.len - i) {
+        PushedDescriptor:d = all[i];
+        bool:buffer_type = ((d.type == TYPE_UNIFORM) || (d.type == TYPE_STORAGE));
+        bool:good = ((d.binding >= 0i64) && (d.binding < MOST_PUSHED) && (d.thing != 0i64) && (d.type >= TYPE_UNIFORM) && (d.type <= TYPE_IMAGE_AND_SAMPLER) && (raw is_place(d.offset)) && (raw is_place(d.bytes))
+                     && ((!buffer_type) || (d.bytes > 0i64)) && ((d.type != TYPE_IMAGE_AND_SAMPLER) || (d.sampler != 0i64)));
+        if (!(raw needs(e, good))) { pass NIL; }
+        i = i + 1i64;
+    }
+    if (!(raw begin_cmd(e, OP_PUSH_DESCRIPTORS, 1i64 + (5i64 * all.len)))) { pass NIL; }
+    drop put(e, all.len);
+    i = 0i64;
+    while (i < all.len) decreases (all.len - i) {
+        PushedDescriptor:d = all[i];
+        drop put(e, d.binding | (d.type << 32i64));
+        drop put(e, d.thing);
+        drop put(e, d.offset);
+        drop put(e, d.bytes);
+        drop put(e, d.sampler);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// The set for all of the frame, whose numbers for this frame begin at `offset` of its buffer.
+pub func:cmd_bind_frame = NIL(CmdEncoder->:e, int64:offset) never fails {
+    if (!(raw has_pipeline(e))) { pass NIL; }
+    if (!(raw needs(e, raw is_word(offset)))) { pass NIL; }
+    if (raw begin_cmd(e, OP_BIND_FRAME, 1i64)) { drop put(e, offset); }
+    pass NIL;
+};
+
+pub func:cmd_bind_vertices = NIL(CmdEncoder->:e, int64:binding, int64:buffer_handle, int64:offset) never fails {
+    if (!(raw needs(e, (binding >= 0i64) && (binding < MOST_VERTEX_BUFFERS) && (buffer_handle != 0i64) && (raw is_place(offset))))) { pass NIL; }
+    if (raw begin_cmd(e, OP_BIND_VERTICES, 3i64)) { drop put(e, binding); drop put(e, buffer_handle); drop put(e, offset); }
+    pass NIL;
+};
+// With indices of 2 or 4 bytes.
+pub func:cmd_bind_index = NIL(CmdEncoder->:e, int64:buffer_handle, int64:offset, int64:bytes) never fails {
+    if (!(raw needs(e, (buffer_handle != 0i64) && ((bytes == 2i64) || (bytes == 4i64)) && (raw is_place(offset)) && (offset % bytes == 0i64)))) { pass NIL; }
+    if (raw begin_cmd(e, OP_BIND_INDEX, 3i64)) { drop put(e, buffer_handle); drop put(e, offset); drop put(e, bytes); }
+    pass NIL;
+};
+
+// --- What is done
+
+pub func:cmd_draw = NIL(CmdEncoder->:e, int64:vertices, int64:instances, int64:first_vertex, int64:first_instance) never fails {
+    if (!(raw inside(e))) { pass NIL; }
+    if (!(raw has_pipeline(e))) { pass NIL; }
+    if (!(raw needs(e, (raw is_word(vertices)) && (raw is_word(instances)) && (raw is_word(first_vertex)) && (raw is_word(first_instance))))) { pass NIL; }
+    if (raw begin_cmd(e, OP_DRAW, 4i64)) { drop put(e, vertices); drop put(e, instances); drop put(e, first_vertex); drop put(e, first_instance); }
+    pass NIL;
+};
+pub func:cmd_draw_indexed_instanced = NIL(CmdEncoder->:e, int64:indices, int64:instances, int64:first_index, int64:added, int64:first_instance) never fails {
+    if (!(raw inside(e))) { pass NIL; }
+    if (!(raw has_pipeline(e))) { pass NIL; }
+    bool:good = ((raw is_word(indices)) && (raw is_word(instances)) && (raw is_word(first_index)) && (added >= -2147483648i64) && (added <= 2147483647i64) && (raw is_word(first_instance)));
+    if (!(raw needs(e, good))) { pass NIL; }
+    if (raw begin_cmd(e, OP_DRAW_INDEXED, 5i64)) { drop put(e, indices); drop put(e, instances); drop put(e, first_index); drop put(e, added); drop put(e, first_instance); }
+    pass NIL;
+};
+pub func:cmd_dispatch = NIL(CmdEncoder->:e, int64:x, int64:y, int64:z) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    if (!(raw has_pipeline(e))) { pass NIL; }
+    if (!(raw needs(e, (x >= 0i64) && (y >= 0i64) && (z >= 0i64) && (x <= 65535i64) && (y <= 65535i64) && (z <= 65535i64)))) { pass NIL; }
+    if (raw begin_cmd(e, OP_DISPATCH, 3i64)) { drop put(e, x); drop put(e, y); drop put(e, z); }
+    pass NIL;
+};
+
+// --- Copies
+
+pub func:cmd_copy_buffer = NIL(CmdEncoder->:e, int64:from, int64:from_offset, int64:to, int64:to_offset, int64:bytes) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    if (!(raw needs(e, (from != 0i64) && (to != 0i64) && (raw is_place(from_offset)) && (raw is_place(to_offset)) && (bytes > 0i64) && (raw is_place(bytes))))) { pass NIL; }
+    if (raw begin_cmd(e, OP_COPY_BUFFER, 5i64)) { drop put(e, from); drop put(e, from_offset); drop put(e, to); drop put(e, to_offset); drop put(e, bytes); }
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:ImagePart = { int64:level; int64:x; int64:y; int64:width; int64:height; };
+func:part_is_good = bool(ImagePart:p) pure never fails {
+    pass ((p.level >= 0i64) && (p.level < MOST_LEVELS) && (p.x >= 0i64) && (p.y >= 0i64) && (p.width >= 1i64) && (p.height >= 1i64) && (p.x <= 65535i64) && (p.y <= 65535i64) && (p.width <= 65535i64)
+          && (p.height <= 65535i64));
+};
+
+// `row` pixels lie between the beginnings of two rows of the buffer.
+pub func:cmd_copy_to_image = NIL(CmdEncoder->:e, int64:buffer_handle, int64:offset, int64:row, int64:image, ImagePart:p) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    if (!(raw needs(e, (buffer_handle != 0i64) && (image != 0i64) && (raw is_place(offset)) && (raw part_is_good(p)) && (row >= p.width) && (row <= 65535i64)))) { pass NIL; }
+    if (raw begin_cmd(e, OP_COPY_TO_IMAGE, 9i64)) {
+        int64[9]:v = [buffer_handle, offset, row, image, p.level, p.x, p.y, p.width, p.height];
+        int64:i = 0i64;
+        while (i < 9i64) decreases (9i64 - i) { drop put(e, v[i]); i = i + 1i64; }
+    }
+    pass NIL;
+};
+pub func:cmd_copy_from_image = NIL(CmdEncoder->:e, int64:image, ImagePart:p, int64:buffer_handle, int64:offset, int64:row) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    if (!(raw needs(e, (buffer_handle != 0i64) && (image != 0i64) && (raw is_place(offset)) && (raw part_is_good(p)) && (row >= p.width) && (row <= 65535i64)))) { pass NIL; }
+    if (raw begin_cmd(e, OP_COPY_FROM_IMAGE, 9i64)) {
+        int64[9]:v = [image, p.level, p.x, p.y, p.width, p.height, buffer_handle, offset, row];
+        int64:i = 0i64;
+        while (i < 9i64) decreases (9i64 - i) { drop put(e, v[i]); i = i + 1i64; }
+    }
+    pass NIL;
+};
+// The same pixels of another image.
+pub func:cmd_copy_image = NIL(CmdEncoder->:e, int64:from, int64:from_x, int64:from_y, int64:to, ImagePart:p) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    bool:good = ((from != 0i64) && (to != 0i64) && (from != to) && (raw part_is_good(p)) && (p.level == 0i64) && (from_x >= 0i64) && (from_y >= 0i64) && (from_x <= 65535i64) && (from_y <= 65535i64));
+    if (!(raw needs(e, good))) { pass NIL; }
+    if (raw begin_cmd(e, OP_COPY_IMAGE, 8i64)) {
+        int64[8]:v = [from, from_x, from_y, to, p.x, p.y, p.width, p.height];
+        int64:i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { drop put(e, v[i]); i = i + 1i64; }
+    }
+    pass NIL;
+};
+pub func:cmd_clear_image = NIL(CmdEncoder->:e, int64:image, uint32[4]:color) never fails {
+    if (!(raw outside(e))) { pass NIL; }
+    if (!(raw needs(e, image != 0i64))) { pass NIL; }
+    if (raw begin_cmd(e, OP_CLEAR_IMAGE, 3i64)) { drop put(e, image); drop put(e, raw pair(color[0i64], color[1i64])); drop put(e, raw pair(color[2i64], color[3i64])); }
+    pass NIL;
+};
+
+// From the shared memory into a buffer that is mapped, before anything of the frame begins.
+pub func:cmd_stage = NIL(CmdEncoder->:e, int64:shared_at, int64:bytes, int64:buffer_handle, int64:offset) never fails {
+    if (!(raw needs(e, (buffer_handle != 0i64) && (shared_at >= STAGING_AT) && (bytes > 0i64) && (bytes <= SHM_BYTES - STAGING_AT) && (shared_at <= SHM_BYTES - bytes) && (raw is_place(offset))))) { pass NIL; }
+    if (raw begin_cmd(e, OP_STAGE, 4i64)) { drop put(e, shared_at); drop put(e, bytes); drop put(e, buffer_handle); drop put(e, offset); }
+    pass NIL;
+};
+
+pub func:cmd_timestamp = NIL(CmdEncoder->:e, int64:number) never fails {
+    if (!(raw needs(e, (number >= 0i64) && (number < MOST_TIMES)))) { pass NIL; }
+    if (raw begin_cmd(e, OP_TIMESTAMP, 1i64)) { drop put(e, number); }
+    pass NIL;
+};
+
+// --- Barriers
+
+#[derive(Copy)]
+pub struct:ImageBarrier = {
+    int64:image;
+    int64:before_stages; int64:before_access; int64:after_stages; int64:after_access;
+    int64:before_layout; int64:after_layout;
+    int64:level; int64:levels;
+};
+#[derive(Copy)]
+pub struct:BufferBarrier = { int64:buffer_handle; int64:before_stages; int64:before_access; int64:after_stages; int64:after_access; };
+
+pub func:cmd_pipeline_barrier2 = NIL(CmdEncoder->:e, fixed ImageBarrier[]:images, fixed BufferBarrier[]:buffers) never fails {
+    if (images.len + buffers.len == 0i64) { pass NIL; }
+    if (!(raw outside(e))) { pass NIL; }
+    if (!(raw needs(e, (images.len <= MOST_BARRIERS) && (buffers.len <= MOST_BARRIERS)))) { pass NIL; }
+    if (!(raw begin_cmd(e, OP_BARRIERS, 2i64 + (9i64 * images.len) + (5i64 * buffers.len)))) { pass NIL; }
+    drop put(e, images.len);
+    drop put(e, buffers.len);
+    int64:i = 0i64;
+    while (i < images.len) decreases (images.len - i) {
+        ImageBarrier:b = images[i];
+        int64[9]:v = [b.image, b.before_stages, b.before_access, b.after_stages, b.after_access, b.before_layout, b.after_layout, b.level, b.levels];
+        int64:k = 0i64;
+        while (k < 9i64) decreases (9i64 - k) { drop put(e, v[k]); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < buffers.len) decreases (buffers.len - i) {
+        BufferBarrier:b = buffers[i];
+        int64[5]:v = [b.buffer_handle, b.before_stages, b.before_access, b.after_stages, b.after_access];
+        int64:k = 0i64;
+        while (k < 5i64) decreases (5i64 - k) { drop put(e, v[k]); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Whether all that was said is there and nothing is left open.
+pub func:encoder_is_good = bool(CmdEncoder->:e) never fails { pass ((e.fault == EncodeFault.None) && (!e.rendering)); };

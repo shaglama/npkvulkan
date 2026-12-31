@@ -1,0 +1,147 @@
+; Instructions that no compiler of this stack writes, but others do
+               OpCapability Shader
+               OpCapability Int64
+               OpCapability Matrix
+               OpCapability ImageGatherExtended
+               OpCapability GroupNonUniform
+               OpCapability GroupNonUniformArithmetic
+               OpCapability GroupNonUniformBallot
+               OpCapability DemoteToHelperInvocation
+               OpCapability SampledImageArrayDynamicIndexing
+               OpExtension "SPV_KHR_storage_buffer_storage_class"
+       %glsl = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %uv %out %flag %image %data %push %half
+               OpExecutionMode %main OriginUpperLeft
+       %file = OpString "many.frag"
+               OpSource GLSL 460 %file "void main() {}"
+               OpName %main "main"
+               OpName %Data "Data"
+               OpMemberName %Data 0 "a rather long name of a member"
+               OpModuleProcessed "by hand"
+               OpDecorate %uv Location 0
+               OpDecorate %flag Location 1
+               OpDecorate %flag Flat
+               OpDecorate %out Location 0
+               OpDecorate %image DescriptorSet 0
+               OpDecorate %image Binding 0
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 1
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpMemberDecorate %Data 0 ColMajor
+               OpMemberDecorate %Data 0 MatrixStride 16
+               OpMemberDecorate %Data 1 Offset 64
+               OpMemberDecorate %Data 2 Offset 72
+               OpDecorate %Push Block
+               OpMemberDecorate %Push 0 Offset 16
+               OpMemberDecorate %Push 1 Offset 32
+               OpDecorate %run ArrayStride 4
+               OpDecorate %four ArrayStride 16
+               OpDecorate %count SpecId 3
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %bool = OpTypeBool
+        %f32 = OpTypeFloat 32
+        %u32 = OpTypeInt 32 0
+        %i32 = OpTypeInt 32 1
+        %u64 = OpTypeInt 64 0
+         %v2 = OpTypeVector %f32 2
+         %v3 = OpTypeVector %f32 3
+         %v4 = OpTypeVector %f32 4
+        %iv2 = OpTypeVector %i32 2
+        %uv4 = OpTypeVector %u32 4
+         %m4 = OpTypeMatrix %v4 4
+         %u0 = OpConstant %u32 0
+         %u1 = OpConstant %u32 1
+         %u2 = OpConstant %u32 2
+         %u3 = OpConstant %u32 3
+         %u4 = OpConstant %u32 4
+         %i0 = OpConstant %i32 0
+         %i1 = OpConstant %i32 1
+         %f0 = OpConstant %f32 0
+         %f1 = OpConstant %f32 1
+       %true = OpConstantTrue %bool
+        %big = OpConstant %u64 1234567890123
+      %count = OpSpecConstant %u32 4
+       %twice = OpSpecConstantOp %u32 IMul %count %count
+      %pair4 = OpConstantComposite %uv4 %u0 %u1 %u3 %u4
+      %pick0 = OpSpecConstantOp %u32 CompositeExtract %pair4 2
+         %o0 = OpConstantComposite %iv2 %i0 %i1
+         %o1 = OpConstantComposite %iv2 %i1 %i1
+         %o2 = OpConstantComposite %iv2 %i1 %i0
+         %o3 = OpConstantComposite %iv2 %i0 %i0
+      %iv2x4 = OpTypeArray %iv2 %u4
+    %offsets = OpConstantComposite %iv2x4 %o0 %o1 %o2 %o3
+        %run = OpTypeRuntimeArray %u32
+       %four = OpTypeArray %v4 %u4
+       %Data = OpTypeStruct %m4 %u64 %run
+       %Push = OpTypeStruct %f32 %four
+        %pip = OpTypePointer StorageBuffer %Data
+        %ppu = OpTypePointer PushConstant %Push
+      %ppv4 = OpTypePointer PushConstant %v4
+     %pu32 = OpTypePointer StorageBuffer %u32
+     %pu64 = OpTypePointer StorageBuffer %u64
+        %img = OpTypeImage %f32 2D 0 0 0 1 Unknown
+      %simg = OpTypeSampledImage %img
+     %psimg = OpTypePointer UniformConstant %simg
+       %piv2 = OpTypePointer Input %v2
+      %piu32 = OpTypePointer Input %u32
+       %pov4 = OpTypePointer Output %v4
+       %pfv4 = OpTypePointer Function %v4
+      %ppriv = OpTypePointer Private %f32
+         %uv = OpVariable %piv2 Input
+       %flag = OpVariable %piu32 Input
+        %out = OpVariable %pov4 Output
+      %image = OpVariable %psimg UniformConstant
+       %data = OpVariable %pip StorageBuffer
+       %push = OpVariable %ppu PushConstant
+       %half = OpVariable %ppriv Private %f1
+       %main = OpFunction %void None %fn
+      %first = OpLabel
+      %local = OpVariable %pfv4 Function
+               OpLine %file 3 7
+          %c = OpLoad %v2 %uv
+          %i = OpLoad %simg %image
+          %g = OpImageGather %v4 %i %c %i1 ConstOffsets %offsets
+         %g2 = OpImageSampleExplicitLod %v4 %i %c Grad %c %c
+         %g3 = OpImageSampleImplicitLod %v4 %i %c Bias|ConstOffset %f1 %o1
+               OpNoLine
+         %pw = OpAccessChain %pu64 %data %i1
+          %w = OpLoad %u64 %pw Aligned 8
+         %pr = OpAccessChain %pu32 %data %u2 %u1
+         %a1 = OpAtomicIAdd %u32 %pr %u1 %u0 %u3
+         %am = OpGroupNonUniformFAdd %f32 %u3 Reduce %f1
+         %gb = OpGroupNonUniformBallot %uv4 %u3 %true
+               OpStore %local %g
+               OpCopyMemory %out %local
+        %len = OpArrayLength %u32 %data 2
+               OpSelectionMerge %after None
+               OpSwitch %w %other 5 %five 1099511627776 %large
+       %five = OpLabel
+               OpStore %out %g2
+               OpBranch %large
+      %large = OpLabel
+               OpStore %out %g3 Aligned 16
+               OpBranch %after
+      %other = OpLabel
+               OpDemoteToHelperInvocation
+               OpBranch %after
+      %after = OpLabel
+         %ph = OpPhi %f32 %f0 %large %am %other
+         %fl = OpLoad %u32 %flag
+         %is = OpIEqual %bool %fl %u4
+               OpSelectionMerge %end None
+               OpBranchConditional %is %kill %go 1 9
+       %kill = OpLabel
+               OpTerminateInvocation
+         %go = OpLabel
+         %pp = OpAccessChain %ppv4 %push %i1 %u3
+         %pv = OpLoad %v4 %pp
+        %mix = OpExtInst %v4 %glsl FMix %pv %g %pv
+        %res = OpVectorTimesScalar %v4 %mix %ph
+               OpStore %out %res
+               OpBranch %end
+        %end = OpLabel
+               OpReturn
+               OpFunctionEnd

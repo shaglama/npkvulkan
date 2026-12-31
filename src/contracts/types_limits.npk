@@ -1,0 +1,184 @@
+mod:types_limits;
+
+// Vulkan's own numbers, as far as they are used here, what a device can do, and what can come of a frame.
+
+// What went wrong for good. A context after EVkDeviceLost, EVkOutOfMemory in a frame, or anything of the bridge can only be shut down.
+pub error:EVkUnsupported;           // no device that is good enough
+pub error:EVkDeviceLost;
+pub error:EVkOutOfMemory;
+pub error:EVkFailed;                // the driver says no, for a reason that is its own
+pub error:EVkContextLost;           // used after one of these
+pub error:EVkBadUse;                // a handle that is gone, a value that can't be, or a call at the wrong time
+
+pub fixed int64:VULKAN_1_3 = 4206592i64;
+pub fixed int64:VULKAN_1_4 = 4210688i64;
+
+// --- Formats of pixels
+pub fixed int64:FORMAT_NONE = 0i64;
+pub fixed int64:FORMAT_R8_UNORM = 9i64;
+pub fixed int64:FORMAT_R8G8_UNORM = 16i64;
+pub fixed int64:FORMAT_R8G8B8A8_UNORM = 37i64;
+pub fixed int64:FORMAT_B8G8R8A8_UNORM = 44i64;
+pub fixed int64:FORMAT_B8G8R8A8_SRGB = 50i64;
+pub fixed int64:FORMAT_R16_UNORM = 70i64;
+pub fixed int64:FORMAT_R16G16_UINT = 81i64;
+pub fixed int64:FORMAT_R16G16_SINT = 82i64;
+pub fixed int64:FORMAT_R16G16_UNORM = 77i64;
+pub fixed int64:FORMAT_R16G16B16A16_UINT = 95i64;
+pub fixed int64:FORMAT_R16G16B16A16_SFLOAT = 97i64;
+pub fixed int64:FORMAT_R32_UINT = 98i64;
+pub fixed int64:FORMAT_R32_SFLOAT = 100i64;
+pub fixed int64:FORMAT_R32G32_SFLOAT = 103i64;
+pub fixed int64:FORMAT_R32G32B32_SFLOAT = 106i64;
+pub fixed int64:FORMAT_R32G32B32A32_SFLOAT = 109i64;
+pub fixed int64:FORMAT_D32_SFLOAT = 126i64;
+pub fixed int64:FORMAT_NV12 = 1000156003i64;            // G8_B8R8_2PLANE_420_UNORM
+pub fixed int64:FORMAT_P010 = 1000156013i64;            // G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+
+// The bytes of a pixel, or 0 for a format that isn't in rows of pixels.
+pub func:format_bytes = int64(int64:format) pure never fails {
+    pick (format) {
+        (FORMAT_R8_UNORM) { pass 1i64; },
+        (FORMAT_R8G8_UNORM, FORMAT_R16_UNORM) { pass 2i64; },
+        (FORMAT_R8G8B8A8_UNORM, FORMAT_B8G8R8A8_UNORM, FORMAT_B8G8R8A8_SRGB, FORMAT_R16G16_UINT, FORMAT_R16G16_SINT, FORMAT_R16G16_UNORM, FORMAT_R32_UINT, FORMAT_R32_SFLOAT, FORMAT_D32_SFLOAT) { pass 4i64; },
+        (FORMAT_R16G16B16A16_UINT, FORMAT_R16G16B16A16_SFLOAT, FORMAT_R32G32_SFLOAT) { pass 8i64; },
+        (FORMAT_R32G32B32_SFLOAT) { pass 12i64; },
+        (FORMAT_R32G32B32A32_SFLOAT) { pass 16i64; },
+        (*) { pass 0i64; }
+    }
+};
+pub func:is_depth_format = bool(int64:format) pure never fails { pass (format == FORMAT_D32_SFLOAT); };
+
+// --- What buffers and images are for
+pub fixed int64:BUFFER_COPY_FROM = 1i64;
+pub fixed int64:BUFFER_COPY_TO = 2i64;
+pub fixed int64:BUFFER_UNIFORM = 16i64;
+pub fixed int64:BUFFER_STORAGE = 32i64;
+pub fixed int64:BUFFER_INDEX = 64i64;
+pub fixed int64:BUFFER_VERTEX = 128i64;
+pub fixed int64:BUFFER_INDIRECT = 256i64;
+pub fixed int64:IMAGE_COPY_FROM = 1i64;
+pub fixed int64:IMAGE_COPY_TO = 2i64;
+pub fixed int64:IMAGE_SAMPLED = 4i64;
+pub fixed int64:IMAGE_STORAGE = 8i64;
+pub fixed int64:IMAGE_COLOR = 16i64;                    // drawn into
+pub fixed int64:IMAGE_DEPTH = 32i64;
+pub fixed int64:IMAGE_HOST_COPY = 4194304i64;
+
+// --- When and how something is used (synchronization2)
+pub fixed int64:STAGE_NONE = 0i64;
+pub fixed int64:STAGE_INDIRECT = 2i64;
+pub fixed int64:STAGE_VERTEX = 8i64;
+pub fixed int64:STAGE_FRAGMENT = 128i64;
+pub fixed int64:STAGE_EARLY_DEPTH = 256i64;
+pub fixed int64:STAGE_LATE_DEPTH = 512i64;
+pub fixed int64:STAGE_COLOR = 1024i64;
+pub fixed int64:STAGE_COMPUTE = 2048i64;
+pub fixed int64:STAGE_HOST = 16384i64;
+pub fixed int64:STAGE_ALL = 65536i64;
+pub fixed int64:STAGE_COPY = 4294967296i64;
+pub fixed int64:STAGE_BLIT = 17179869184i64;
+pub fixed int64:STAGE_CLEAR = 34359738368i64;
+pub fixed int64:STAGE_INDEX = 68719476736i64;
+pub fixed int64:STAGE_ATTRIBUTES = 137438953472i64;
+
+pub fixed int64:ACCESS_NONE = 0i64;
+pub fixed int64:ACCESS_INDIRECT_READ = 1i64;
+pub fixed int64:ACCESS_INDEX_READ = 2i64;
+pub fixed int64:ACCESS_ATTRIBUTE_READ = 4i64;
+pub fixed int64:ACCESS_UNIFORM_READ = 8i64;
+pub fixed int64:ACCESS_COLOR_READ = 128i64;
+pub fixed int64:ACCESS_COLOR_WRITE = 256i64;
+pub fixed int64:ACCESS_DEPTH_READ = 512i64;
+pub fixed int64:ACCESS_DEPTH_WRITE = 1024i64;
+pub fixed int64:ACCESS_COPY_READ = 2048i64;
+pub fixed int64:ACCESS_COPY_WRITE = 4096i64;
+pub fixed int64:ACCESS_HOST_READ = 8192i64;
+pub fixed int64:ACCESS_HOST_WRITE = 16384i64;
+pub fixed int64:ACCESS_SAMPLED_READ = 4294967296i64;
+pub fixed int64:ACCESS_STORAGE_READ = 8589934592i64;
+pub fixed int64:ACCESS_STORAGE_WRITE = 17179869184i64;
+// Those that change something: color, depth, copies, the host and storage
+pub fixed int64:ALL_WRITES = 17179890944i64;
+
+pub fixed int64:LAYOUT_UNDEFINED = 0i64;
+pub fixed int64:LAYOUT_GENERAL = 1i64;
+pub fixed int64:LAYOUT_COPY_FROM = 6i64;
+pub fixed int64:LAYOUT_COPY_TO = 7i64;
+pub fixed int64:LAYOUT_READ_ONLY = 1000314000i64;       // READ_ONLY_OPTIMAL
+pub fixed int64:LAYOUT_ATTACHMENT = 1000314001i64;      // ATTACHMENT_OPTIMAL
+pub fixed int64:LAYOUT_PRESENT = 1000001002i64;
+
+// --- Memory
+pub fixed int64:MEMORY_DEVICE = 1i64;
+pub fixed int64:MEMORY_VISIBLE = 2i64;
+pub fixed int64:MEMORY_COHERENT = 4i64;
+pub fixed int64:MEMORY_CACHED = 8i64;
+
+// --- A device
+
+pub fixed int64:MOST_MEMORY_TYPES = 32i64;
+
+pub struct:DeviceCaps = {
+    int64:api_version;                          // VULKAN_1_3 or more
+    int64:vendor; int64:device; int64:driver_id; int64:driver_version;
+    uint8[16]:cache_uuid;                       // of its pipeline cache
+    uint8[64]:name; int64:name_len;
+    bool:is_cpu_device;                         // like lavapipe: a renderer that has a way of its own on the CPU should rather use that
+    int64:max_push_const_bytes;                 // 128 to 256
+    int64:buf_img_granularity;
+    int64:non_coherent_atom;
+    int64:max_image_side;
+    int64:max_workgroup_invocations;
+    int64:min_uniform_align; int64:min_storage_align;
+    int64:max_bindless_images;                  // of the table of all images
+    int64:memory_types;
+    int64[32]:memory_flags;                     // what each type of memory is
+    int64:timestamp_bits;
+    int64:timestamp_ns_1024;                    // nanoseconds of 1,024 ticks
+    bool:host_image_copy;
+    bool:maintenance5;
+    bool:dual_src_blend;
+    bool:device_fault;
+    bool:demote;
+    bool:pipeline_robustness;
+    bool:sampler_ycbcr;
+    bool:can_present_x11;
+    bool:can_export_dmabuf;
+    bool:same_device_as_display;
+    bool:implicit_sync;
+    bool:present_is_copy;
+    bool:transparent_surface;
+    bool:headless_surface;
+    bool:validation;                            // the layer of Khronos is there and counts mistakes
+};
+
+// How long a call to the driver may take before it is killed, and how long the driver waits for the GPU at most, which is always less.
+#[derive(Copy)]
+pub struct:VkDeadlines = { int64:handshake_ms; int64:device_ms; int64:pipeline_ms; int64:call_ms; int64:gpu_wait_ms; };
+pub fixed VkDeadlines:DEFAULT_DEADLINES = VkDeadlines{ handshake_ms: 10000i64, device_ms: 10000i64, pipeline_ms: 30000i64, call_ms: 2000i64, gpu_wait_ms: 100i64 };
+
+pub struct:VkLimits = {
+    int64:slab_bytes;                           // of one piece of GPU memory
+    int64:staging_bytes;                        // that pictures and numbers go through
+    int64:frames;                               // that the GPU may be behind
+};
+pub fixed VkLimits:DEFAULT_VK_LIMITS = VkLimits{ slab_bytes: 67108864i64, staging_bytes: 16777216i64, frames: 2i64 };
+
+#[derive(Copy)]
+pub enum:PresentOutcome = {
+    Presented;
+    Suboptimal;             // shown, but the window has another size by now
+    OutOfDate;              // not shown: the surface has to be made again
+    SurfaceLost;
+    TimedOut;               // the GPU or the window system took too long. Nothing is lost
+    NoFreeImage;            // all are with the window system
+    Skipped;                // a window without a size, or that nobody sees
+};
+
+// --- Images that others show
+
+pub fixed int64:MOST_MODIFIERS = 64i64;
+pub struct:DmaBufConstraints = { int64:fourcc; int64[64]:modifiers; int64:modifier_count; };       // those that whoever shows them can take, the best ones first
+#[derive(Copy)]
+pub struct:DmaBufImage = { int64:file; int64:fourcc; int64:modifier; int64:width; int64:height; int64:plane_count; int64[4]:offset; int64[4]:pitch; };     // the file belongs to the pool

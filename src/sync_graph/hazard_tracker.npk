@@ -1,0 +1,144 @@
+mod:hazard_tracker;
+
+// Which barriers a frame needs. For each buffer and each level of an image it is known who wrote it last, who has read it since, and to whom that write has been made visible. A read by somebody who
+// can see the write needs nothing; every other use gets the barrier that it needs, and not a wider one. A change of its layout is a write of the image.
+use "../contracts/types_limits.npk".*;
+
+fixed int64:MOST_SEEN = 8i64;
+
+#[derive(Copy)]
+pub struct:UseState = {
+    int64:write_stages; int64:write_access;     // the last write, or none
+    int64:seen;                                 // how many uses can see it, each with its stages and accesses
+    int64[8]:seen_stages; int64[8]:seen_access;
+    int64:read_stages;                          // that have read it since
+    int64:layout;                               // of an image
+};
+pub fixed UseState:NEVER_USED = UseState{ write_stages: 0i64, write_access: 0i64, seen: 0i64, seen_stages: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64], seen_access: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64], read_stages: 0i64,
+                                          layout: LAYOUT_UNDEFINED };
+
+#[derive(Copy)]
+pub struct:Sync2Barrier = {
+    bool:needed;
+    int64:before_stages; int64:before_access; int64:after_stages; int64:after_access;
+    int64:before_layout; int64:after_layout;
+};
+
+func:sees = bool(UseState->:s, int64:stages, int64:access) never fails {
+    int64:i = 0i64;
+    while ((i < s.seen) && (i < MOST_SEEN)) decreases (MOST_SEEN - i) {
+        if (((stages & ~s.seen_stages[i]) == 0i64) && ((access & ~s.seen_access[i]) == 0i64)) { pass true; }
+        i = i + 1i64;
+    }
+    pass false;
+};
+
+// One more that can see the last write. The first of eight is forgotten for a ninth: then it gets a barrier once more, which is right, too.
+func:let_see = NIL(UseState->:s, int64:stages, int64:access) never fails {
+    int64:i = 0i64;
+    while ((i < s.seen) && (i < MOST_SEEN)) decreases (MOST_SEEN - i) {
+        if (s.seen_access[i] == access) { s.seen_stages[i] = s.seen_stages[i] | stages; pass NIL; }
+        i = i + 1i64;
+    }
+    if (s.seen >= MOST_SEEN) {
+        i = 0i64;
+        while (i + 1i64 < MOST_SEEN) decreases (MOST_SEEN - i) { s.seen_stages[i] = s.seen_stages[i + 1i64]; s.seen_access[i] = s.seen_access[i + 1i64]; i = i + 1i64; }
+        s.seen = MOST_SEEN - 1i64;
+    }
+    s.seen_stages[s.seen] = stages;
+    s.seen_access[s.seen] = access;
+    s.seen = s.seen + 1i64;
+    pass NIL;
+};
+
+// The barrier before the use of something that is in this state, and changes the state to the one after it. `layout` is that which the use wants, and stays LAYOUT_UNDEFINED for buffers. `forget`
+// says that what is in the image is of no use any more.
+pub func:synth_sync2_barrier = Sync2Barrier(UseState->:s, int64:stages, int64:access, int64:layout, bool:forget) never fails {
+    bool:writes = ((access & ALL_WRITES) != 0i64);
+    bool:turns = (layout != s.layout);
+    Sync2Barrier:b = Sync2Barrier{ needed: false, before_stages: 0i64, before_access: 0i64, after_stages: stages, after_access: access,
+                                   before_layout: is (forget) : LAYOUT_UNDEFINED : s.layout, after_layout: layout };
+    if (writes || turns) {
+        // Behind all who have read it. They were behind the write, so that it has reached memory already. Without any, behind the write itself
+        if (s.read_stages != 0i64) { b.needed = true; b.before_stages = s.read_stages; }
+        else if (s.write_stages != 0i64) { b.needed = true; b.before_stages = s.write_stages; b.before_access = s.write_access; }
+        if (turns) { b.needed = true; }
+        s.write_stages = stages;
+        s.write_access = access & ALL_WRITES;
+        s.read_stages = is (writes) : 0i64 : stages;
+        s.layout = layout;
+        // A write is seen by nobody yet, but a new layout by those who asked for it
+        s.seen = 0i64;
+        if (!writes) { drop let_see(s, stages, access); }
+        pass b;
+    }
+    s.read_stages = s.read_stages | stages;
+    if ((stages == 0i64) || (s.write_stages == 0i64) || (raw sees(s, stages, access))) { pass b; }
+    b.needed = true;
+    b.before_stages = s.write_stages;
+    b.before_access = s.write_access;
+    drop let_see(s, stages, access);
+    pass b;
+};
+
+// Somebody else has had it, like the window system, and gives it back by a semaphore for which `stages` wait: whatever comes next has to be behind these.
+pub func:handed_over = UseState(int64:stages, int64:layout) never fails {
+    UseState:s = NEVER_USED;
+    s.write_stages = stages;
+    s.layout = layout;
+    pass s;
+};
+
+// --- All things
+
+pub fixed int64:TRACKED_LEVELS = 15i64;
+
+// States by the place of a handle: a buffer has one, and an image one for each level.
+pub struct:ResourceStateTable = { List<int32>:first; List<UseState>:states; List<int32>:counts; List<uint32>:gens; };
+
+pub func:state_table = ResourceStateTable() never fails {
+    pass ResourceStateTable{ first: raw list_init::<int32>(64i64), states: raw list_init::<UseState>(32i64), counts: raw list_init::<int32>(64i64), gens: raw list_init::<uint32>(64i64) };
+};
+
+// Something new, that nobody has used. Its place may have been that of something else.
+pub func:track = NIL(ResourceStateTable->:t, int32:slot, uint32:gen, int64:levels) never fails {
+    int64:i = slot => int64;
+    if ((i < 0i64) || (i > 65535i64)) { pass NIL; }
+    int64:n = is (levels < 1i64) : 1i64 : (is (levels > TRACKED_LEVELS) : TRACKED_LEVELS : levels);
+    while (t.first.count <= i) decreases (i + 1i64 - t.first.count) { drop list_push(@t.first, -1i32); drop list_push(@t.counts, 0i32); drop list_push(@t.gens, 0u32); }
+    if ((t.first[i] < 0i32) || ((t.counts[i] => int64) < n)) {
+        t.first[i] = t.states.count =>! int32;
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) { drop list_push(@t.states, NEVER_USED); k = k + 1i64; }
+    }
+    t.counts[i] = n =>! int32;
+    t.gens[i] = gen;
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { t.states[(t.first[i] => int64) + k] = NEVER_USED; k = k + 1i64; }
+    pass NIL;
+};
+
+// Where the state of a level is, or -1 for something that isn't tracked.
+pub func:state_place = int64(ResourceStateTable->:t, int32:slot, uint32:gen, int64:level) never fails {
+    int64:i = slot => int64;
+    if ((i < 0i64) || (i >= t.first.count) || (level < 0i64)) { pass -1i64; }
+    if ((t.first[i] < 0i32) || (t.gens[i] != gen) || (level >= (t.counts[i] => int64))) { pass -1i64; }
+    pass (t.first[i] => int64) + level;
+};
+
+// All levels of an image have been handed over.
+pub func:hand_over = NIL(ResourceStateTable->:t, int32:slot, uint32:gen, int64:stages, int64:layout) never fails {
+    int64:level = 0i64;
+    while (level < TRACKED_LEVELS) decreases (TRACKED_LEVELS - level) {
+        int64:p = raw state_place(t, slot, gen, level);
+        if (p >= 0i64) { t.states[p] = raw handed_over(stages, layout); }
+        level = level + 1i64;
+    }
+    pass NIL;
+};
+
+pub func:use_resource = Sync2Barrier(ResourceStateTable->:t, int32:slot, uint32:gen, int64:level, int64:stages, int64:access, int64:layout, bool:forget) never fails {
+    int64:p = raw state_place(t, slot, gen, level);
+    if (p < 0i64) { pass Sync2Barrier{ needed: false, before_stages: 0i64, before_access: 0i64, after_stages: 0i64, after_access: 0i64, before_layout: 0i64, after_layout: 0i64 }; }
+    pass (raw synth_sync2_barrier(@t.states[p], stages, access, layout, forget));
+};

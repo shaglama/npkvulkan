@@ -1,0 +1,221 @@
+mod:fixtures_spv;
+
+// The shaders that the tests of this repository draw with. It ships none: those of the user interface are npkrender-gpu's.
+use "../src/spirv/spirv_builder.npk".*;
+
+pub fixed uint32:F_0 = 0u32;
+pub fixed uint32:F_1 = 1065353216u32;
+pub fixed uint32:F_2 = 1073741824u32;
+pub fixed uint32:F_HALF = 1056964608u32;
+pub fixed uint32:F_MINUS_1 = 3212836864u32;
+
+// A quad in memory, by the scalar layout: vec2 corner, vec2 size, float depth, vec4 colour, vec2 of an image and of a sampler as numbers. 44 bytes.
+pub fixed int64:QUAD_BYTES = 44i64;
+
+struct:Types = { uint32:nothing; uint32:f32; uint32:u32; uint32:vec2; uint32:vec4; uint32:uvec2; uint32:run; };
+
+func:types_of = Types(SpirvBuilder->:b) never fails {
+    uint32:nothing = raw op_type_void(b);
+    uint32:f32 = raw op_type_float(b, 32u32);
+    uint32:u32 = raw op_type_int(b, 32u32, false);
+    uint32[1]:none = [nothing];
+    pass Types{ nothing: nothing, f32: f32, u32: u32, vec2: raw op_type_vector(b, f32, 2u32), vec4: raw op_type_vector(b, f32, 4u32), uvec2: raw op_type_vector(b, u32, 2u32),
+                run: raw op_type_function(b, none[0i64...1i64]) };
+};
+
+func:finish = List<uint32>(SpirvBuilder->:b, uint32:model, uint32:function_id, fixed uint32[]:interface) never fails {
+    drop effect0(b, SPV_RETURN);
+    drop op_function_end(b);
+    drop op_entry_point(b, model, function_id, "main", interface);
+    uint32[1]:none = [];
+    if (model == MODEL_FRAGMENT) { drop op_execution_mode(b, function_id, MODE_ORIGIN_UPPER_LEFT, none[0i64...0i64]); }
+    pass (raw spirv_words(b));
+};
+
+// Quads from a buffer, four vertices for each instance. Set 2, binding 0; the size of the target in push constants.
+pub func:quad_vertex = List<uint32>() never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    Types:t = raw types_of(@b);
+    uint32[5]:members = [t.vec2, t.vec2, t.f32, t.vec4, t.uvec2];
+    uint32[5]:offsets = [0u32, 8u32, 16u32, 20u32, 36u32];
+    uint32:quad = raw op_type_struct(@b, members[0i64...5i64]);
+    drop place_members(@b, quad, offsets[0i64...5i64]);
+    uint32[1]:all = [raw op_type_runtime_array(@b, quad, 44u32)];
+    uint32[1]:zero_offset = [0u32];
+    uint32:block = raw op_type_block(@b, all[0i64...1i64], zero_offset[0i64...1i64]);
+    uint32:quads = raw op_resource(@b, CLASS_STORAGE_BUFFER, block, 2u32, 0u32);
+    uint32[1]:none = [];
+    drop op_member_decorate(@b, block, 0u32, DEC_NON_WRITABLE, none[0i64...0i64]);
+    uint32[1]:push_members = [t.vec2];
+    uint32:push_block = raw op_type_block(@b, push_members[0i64...1i64], zero_offset[0i64...1i64]);
+    uint32:push = raw op_variable(@b, CLASS_PUSH_CONSTANT, push_block);
+    uint32:vertex = raw op_builtin(@b, CLASS_INPUT, t.u32, BUILTIN_VERTEX_INDEX);
+    uint32:instance = raw op_builtin(@b, CLASS_INPUT, t.u32, BUILTIN_INSTANCE_INDEX);
+    uint32:position = raw op_builtin(@b, CLASS_OUTPUT, t.vec4, BUILTIN_POSITION);
+    uint32:colour = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32:where_in = raw op_location(@b, CLASS_OUTPUT, t.vec2, 1u32);
+    uint32:which = raw op_location(@b, CLASS_OUTPUT, t.uvec2, 2u32);
+
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    drop op_label(@b, raw new_id(@b));
+    uint32:v = raw op1(@b, SPV_LOAD, t.u32, vertex);
+    uint32:i = raw op1(@b, SPV_LOAD, t.u32, instance);
+    uint32:one = raw op_const_u32(@b, 1u32);
+    uint32:cx = raw op1(@b, SPV_U_TO_F, t.f32, raw op2(@b, SPV_BIT_AND, t.u32, v, one));
+    uint32:cy = raw op1(@b, SPV_U_TO_F, t.f32, raw op2(@b, SPV_SHIFT_RIGHT, t.u32, v, one));
+    uint32:corner = raw op2(@b, SPV_CONSTRUCT, t.vec2, cx, cy);
+    uint32:n0 = raw op_const_u32(@b, 0u32);
+    uint32[4]:path = [quads, n0, i, n0];
+    uint32:from = raw op1(@b, SPV_LOAD, t.vec2, raw op_value(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_STORAGE_BUFFER, t.vec2), path[0i64...4i64]));
+    path[3i64] = one;
+    uint32:size = raw op1(@b, SPV_LOAD, t.vec2, raw op_value(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_STORAGE_BUFFER, t.vec2), path[0i64...4i64]));
+    path[3i64] = raw op_const_u32(@b, 2u32);
+    uint32:depth = raw op1(@b, SPV_LOAD, t.f32, raw op_value(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_STORAGE_BUFFER, t.f32), path[0i64...4i64]));
+    path[3i64] = raw op_const_u32(@b, 3u32);
+    uint32:c = raw op1(@b, SPV_LOAD, t.vec4, raw op_value(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_STORAGE_BUFFER, t.vec4), path[0i64...4i64]));
+    path[3i64] = raw op_const_u32(@b, 4u32);
+    uint32:w = raw op1(@b, SPV_LOAD, t.uvec2, raw op_value(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_STORAGE_BUFFER, t.uvec2), path[0i64...4i64]));
+    uint32:target = raw op1(@b, SPV_LOAD, t.vec2, raw op2(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_PUSH_CONSTANT, t.vec2), push, n0));
+    // Pixels to -1 to 1
+    uint32:p = raw op2(@b, SPV_F_ADD, t.vec2, from, raw op2(@b, SPV_F_MUL, t.vec2, corner, size));
+    uint32:q = raw op2(@b, SPV_VECTOR_TIMES_SCALAR, t.vec2, raw op2(@b, SPV_F_DIV, t.vec2, p, target), raw op_const_f32(@b, F_2));
+    uint32:f1 = raw op_const_f32(@b, F_1);
+    uint32[3]:ones = [t.vec2, f1, f1];
+    uint32:r = raw op2(@b, SPV_F_SUB, t.vec2, q, raw op_const_composite(@b, ones[0i64...3i64]));
+    drop effect2(@b, SPV_STORE, position, raw op3(@b, SPV_CONSTRUCT, t.vec4, r, depth, f1));
+    drop effect2(@b, SPV_STORE, colour, c);
+    drop effect2(@b, SPV_STORE, where_in, corner);
+    drop effect2(@b, SPV_STORE, which, w);
+    uint32[7]:used = [quads, push, vertex, instance, position, colour, where_in];
+    uint32[8]:interface = [used[0i64], used[1i64], used[2i64], used[3i64], used[4i64], used[5i64], used[6i64], which];
+    pass (raw finish(@b, MODEL_VERTEX, main_id, interface[0i64...8i64]));
+};
+
+// The colour of the quad.
+pub func:colour_fragment = List<uint32>() never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    Types:t = raw types_of(@b);
+    uint32:colour = raw op_location(@b, CLASS_INPUT, t.vec4, 0u32);
+    uint32:out = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    drop op_label(@b, raw new_id(@b));
+    drop effect2(@b, SPV_STORE, out, raw op1(@b, SPV_LOAD, t.vec4, colour));
+    uint32[2]:interface = [colour, out];
+    pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...2i64]));
+};
+
+// An image from the table of all images (set 1, binding 0) through one of the samplers (binding 1), times the colour.
+pub func:image_fragment = List<uint32>() never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    drop need_capability(@b, CAP_RUNTIME_DESCRIPTOR_ARRAY);
+    drop need_capability(@b, CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM);
+    Types:t = raw types_of(@b);
+    uint32:image = raw op_type_image_2d(@b, t.f32, false, 0u32);
+    uint32:sampler = raw op_type_sampler(@b);
+    uint32:sampled = raw op_type_sampled_image(@b, image);
+    uint32:images = raw op_resource(@b, CLASS_UNIFORM_CONSTANT, raw op_type_runtime_array(@b, image, 0u32), 1u32, 0u32);
+    uint32:samplers = raw op_resource(@b, CLASS_UNIFORM_CONSTANT, raw op_type_array(@b, sampler, 4u32, 0u32), 1u32, 1u32);
+    uint32:colour = raw op_location(@b, CLASS_INPUT, t.vec4, 0u32);
+    uint32:where_in = raw op_location(@b, CLASS_INPUT, t.vec2, 1u32);
+    uint32:which = raw op_location(@b, CLASS_INPUT, t.uvec2, 2u32);
+    uint32[1]:none = [];
+    drop op_decorate(@b, which, DEC_FLAT, none[0i64...0i64]);
+    uint32:out = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    drop op_label(@b, raw new_id(@b));
+    uint32:w = raw op1(@b, SPV_LOAD, t.uvec2, which);
+    uint32:n = raw op2(@b, SPV_EXTRACT, t.u32, w, 0u32);
+    drop op_decorate(@b, n, DEC_NON_UNIFORM, none[0i64...0i64]);
+    uint32:at = raw op2(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_UNIFORM_CONSTANT, image), images, n);
+    drop op_decorate(@b, at, DEC_NON_UNIFORM, none[0i64...0i64]);
+    uint32:i = raw op1(@b, SPV_LOAD, image, at);
+    drop op_decorate(@b, i, DEC_NON_UNIFORM, none[0i64...0i64]);
+    uint32:s = raw op1(@b, SPV_LOAD, sampler, raw op2(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_UNIFORM_CONSTANT, sampler), samplers, raw op2(@b, SPV_EXTRACT, t.u32, w, 1u32)));
+    uint32:both = raw op2(@b, SPV_SAMPLED_IMAGE, sampled, i, s);
+    drop op_decorate(@b, both, DEC_NON_UNIFORM, none[0i64...0i64]);
+    uint32:v = raw op2(@b, SPV_SAMPLE, t.vec4, both, raw op1(@b, SPV_LOAD, t.vec2, where_in));
+    drop effect2(@b, SPV_STORE, out, raw op2(@b, SPV_F_MUL, t.vec4, v, raw op1(@b, SPV_LOAD, t.vec4, colour)));
+    uint32[6]:interface = [images, samplers, colour, where_in, which, out];
+    pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...6i64]));
+};
+
+// Two colours for one pixel: its own, and how much of what is behind it goes away, which here is more to the right.
+pub func:two_colour_fragment = List<uint32>() never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    Types:t = raw types_of(@b);
+    uint32:colour = raw op_location(@b, CLASS_INPUT, t.vec4, 0u32);
+    uint32:where_in = raw op_location(@b, CLASS_INPUT, t.vec2, 1u32);
+    uint32:out = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32:cover = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32[1]:n0 = [0u32];
+    uint32[1]:n1 = [1u32];
+    drop op_decorate(@b, out, DEC_INDEX, n0[0i64...1i64]);
+    drop op_decorate(@b, cover, DEC_INDEX, n1[0i64...1i64]);
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    drop op_label(@b, raw new_id(@b));
+    uint32:x = raw op2(@b, SPV_EXTRACT, t.f32, raw op1(@b, SPV_LOAD, t.vec2, where_in), 0u32);
+    uint32[4]:same = [x, x, x, x];
+    uint32:k = raw op_value(@b, SPV_CONSTRUCT, t.vec4, same[0i64...4i64]);
+    drop effect2(@b, SPV_STORE, out, raw op2(@b, SPV_F_MUL, t.vec4, raw op1(@b, SPV_LOAD, t.vec4, colour), k));
+    drop effect2(@b, SPV_STORE, cover, k);
+    uint32[4]:interface = [colour, where_in, out, cover];
+    pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...4i64]));
+};
+
+// Sums: each number of the second buffer is that of all in the first up to there. How many there are is the length of the first. Set 2, bindings 0 and 1.
+pub func:sum_compute = List<uint32>() never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    Types:t = raw types_of(@b);
+    uint32[1]:all = [raw op_type_runtime_array(@b, t.u32, 4u32)];
+    uint32[1]:zero_offset = [0u32];
+    uint32:block = raw op_type_block(@b, all[0i64...1i64], zero_offset[0i64...1i64]);
+    uint32:from = raw op_resource(@b, CLASS_STORAGE_BUFFER, block, 2u32, 0u32);
+    uint32:to = raw op_resource(@b, CLASS_STORAGE_BUFFER, block, 2u32, 1u32);
+    uint32:number = raw op_type_pointer(@b, CLASS_STORAGE_BUFFER, t.u32);
+    uint32:bit = raw op_type_bool(@b);
+    uint32:n0 = raw op_const_u32(@b, 0u32);
+    uint32:n1 = raw op_const_u32(@b, 1u32);
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    uint32:begin = raw new_id(@b);
+    uint32:head = raw new_id(@b);
+    uint32:body = raw new_id(@b);
+    uint32:more = raw new_id(@b);
+    uint32:done = raw new_id(@b);
+    uint32:next_i = raw new_id(@b);
+    uint32:next_sum = raw new_id(@b);
+    drop op_label(@b, begin);
+    uint32:n = raw op2(@b, SPV_ARRAY_LENGTH, t.u32, from, 0u32);
+    drop effect1(@b, SPV_BRANCH, head);
+    drop op_label(@b, head);
+    uint32[4]:pi = [n0, begin, next_i, more];
+    uint32:i = raw op_value(@b, SPV_PHI, t.u32, pi[0i64...4i64]);
+    uint32[4]:ps = [n0, begin, next_sum, more];
+    uint32:sum = raw op_value(@b, SPV_PHI, t.u32, ps[0i64...4i64]);
+    uint32:go_on = raw op2(@b, SPV_U_LESS, bit, i, n);
+    drop effect3(@b, SPV_LOOP_MERGE, done, more, 0u32);
+    drop effect3(@b, SPV_BRANCH_IF, go_on, body, done);
+    drop op_label(@b, body);
+    uint32:x = raw op1(@b, SPV_LOAD, t.u32, raw op3(@b, SPV_ACCESS_CHAIN, number, from, n0, i));
+    // Numbers that were spoken of before
+    uint32[5]:add_sum = [t.u32, next_sum, sum, x, 0u32];
+    drop op_effect(@b, SPV_I_ADD, add_sum[0i64...4i64]);
+    drop effect2(@b, SPV_STORE, raw op3(@b, SPV_ACCESS_CHAIN, number, to, n0, i), next_sum);
+    drop effect1(@b, SPV_BRANCH, more);
+    drop op_label(@b, more);
+    uint32[4]:add_i = [t.u32, next_i, i, n1];
+    drop op_effect(@b, SPV_I_ADD, add_i[0i64...4i64]);
+    drop effect1(@b, SPV_BRANCH, head);
+    drop op_label(@b, done);
+    uint32[3]:size = [n1, n1, n1];
+    drop op_execution_mode(@b, main_id, MODE_LOCAL_SIZE_ID, size[0i64...3i64]);
+    uint32[2]:interface = [from, to];
+    pass (raw finish(@b, MODEL_COMPUTE, main_id, interface[0i64...2i64]));
+};
+
+pub fixed int64:FIXTURES = 5i64;
+pub func:fixture = List<uint32>(int64:i) never fails {
+    pick (i) {
+        (0i64) { pass (raw quad_vertex()); }, (1i64) { pass (raw colour_fragment()); }, (2i64) { pass (raw image_fragment()); }, (3i64) { pass (raw two_colour_fragment()); },
+        (*) { pass (raw sum_compute()); }
+    }
+};
