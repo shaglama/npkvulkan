@@ -18,9 +18,10 @@ func:run = NIL(string:path) never fails {
         Out:o = raw out_make();
         if (c.n[0i64] == 1i64) {
             // Whether the layout of an image can be true
-            DmaBufSwapPool:p = raw no_pool();
-            p.modifier_count = 2i64;
-            p.modifiers[1i64] = 77i64;
+            List<int64>:modifiers = raw list_init::<int64>(2i64);
+            drop list_push(@modifiers, 0i64);
+            drop list_push(@modifiers, 77i64);
+            DmaBufSwapPool:p = raw empty_pool(0i64, 0i64, move(modifiers), 0i64, 0i64);
             int64:q = c.from;
             while (q + 104i64 <= c.to) decreases (c.to - q) {
                 int64[13]:v = [];
@@ -33,7 +34,7 @@ func:run = NIL(string:path) never fails {
             }
         }
         else {
-            DmaBufSwapPool:p = raw no_pool();
+            DmaBufSwapPool:p = raw empty_pool(0i64, 0i64, raw list_init::<int64>(1i64), 0i64, 0i64);
             int64:q = c.from;
             int64:made = 0i64;
             while (q + 16i64 <= c.to) decreases (c.to - q) {
@@ -74,7 +75,7 @@ func:run = NIL(string:path) never fails {
 // Whatever the driver says of a file
 pub func:proof_file = int32() never fails {
     DmaBufSwapPool:p = raw no_pool();
-    p.modifier_count = raw veil_any(20i64);
+    drop list_push(@p.modifiers, raw veil_any(20i64));
     DmaBufImage:f = DmaBufImage{ file: 5i64, fourcc: 0i64, modifier: raw veil_any(1i64), width: raw veil_any(2i64), height: raw veil_any(3i64), plane_count: raw veil_any(4i64),
                                  offset: [raw veil_any(5i64), raw veil_any(6i64), raw veil_any(7i64), raw veil_any(8i64)], pitch: [raw veil_any(9i64), raw veil_any(10i64), raw veil_any(11i64), raw veil_any(12i64)] };
     if (raw is_good_file(@p, f, raw veil_any(13i64))) { if (f.width > 65535i64) { pass 1i32; } }

@@ -32,12 +32,11 @@ pub struct:PoolImage = {
 pub struct:DmaBufSwapPool = {
     int64:handle;
     int64:fourcc;
-    int64:modifier_count;
-    int64[64]:modifiers;
+    List<int64>:modifiers;
     int64:width; int64:height;
     int64:frames;               // that it has shown
     int64:taken;                // the number of the image that is drawn to now, or -1
-    PoolImage[8]:images;
+    List<PoolImage>:images;     // MOST_POOL_IMAGES places, or none of a pool that isn't one
 };
 
 fixed DmaBufImage:NO_FILE = DmaBufImage{ file: -1i64, fourcc: 0i64, modifier: 0i64, width: 0i64, height: 0i64, plane_count: 0i64, offset: [0i64, 0i64, 0i64, 0i64], pitch: [0i64, 0i64, 0i64, 0i64] };
@@ -50,7 +49,7 @@ pub struct:PoolChoice = { int64:at; int64:make; };
 pub func:pool_choice = PoolChoice(DmaBufSwapPool->:p) never fails {
     PoolChoice:c = PoolChoice{ at: -1i64, make: -1i64 };
     int64:current = 0i64;
-    int64:i = MOST_POOL_IMAGES;
+    int64:i = p.images.count;
     while (i > 0i64) decreases i {
         i = i - 1i64;
         PoolImage:m = p.images[i];
@@ -66,11 +65,11 @@ pub func:pool_choice = PoolChoice(DmaBufSwapPool->:p) never fails {
 
 // How many frames ago what is in it was the newest one: 1 for the last frame, 0 when nothing is in it.
 pub func:pool_age = int64(DmaBufSwapPool->:p, int64:index) never fails {
-    if ((index < 0i64) || (index >= MOST_POOL_IMAGES)) { pass 0i64; }
+    if ((index < 0i64) || (index >= p.images.count)) { pass 0i64; }
     PoolImage:m = p.images[index];
     pass (is (m.there && (m.shown > 0i64)) : (p.frames + 1i64) - m.shown : 0i64);
 };
-func:is_there = bool(DmaBufSwapPool->:p, int64:index) never fails { if ((index < 0i64) || (index >= MOST_POOL_IMAGES)) { pass false; } pass p.images[index].there; };
+func:is_there = bool(DmaBufSwapPool->:p, int64:index) never fails { if ((index < 0i64) || (index >= p.images.count)) { pass false; } pass p.images[index].there; };
 
 // The frame that was drawn is in it now.
 pub func:pool_shown = NIL(DmaBufSwapPool->:p, int64:index) never fails {
@@ -95,7 +94,7 @@ pub func:pool_returned = Returned(DmaBufSwapPool->:p, int64:index) never fails {
 pub func:pool_retire = int64(DmaBufSwapPool->:p) never fails {
     int64:i = 0i64;
     int64:goes = -1i64;
-    while (i < MOST_POOL_IMAGES) decreases (MOST_POOL_IMAGES - i) {
+    while (i < p.images.count) decreases (p.images.count - i) {
         if (p.images[i].there) { p.images[i].past = true; if ((!p.images[i].busy) && (goes < 0i64)) { goes = i; } }
         i = i + 1i64;
     }
@@ -122,20 +121,28 @@ pub async func:pool_create = DmaBufSwapPool(DriverLink->:l, DmaBufConstraints->:
         while (i < n) decreases (n - i) { drop put(@l.now, constraints.modifiers[i]); i = i + 1i64; }
     }
     relay (await send_new(l, h, HandleKind.Swapchain, l.driver.deadlines.call_ms));
-    pass DmaBufSwapPool{ handle: h, fourcc: constraints.fourcc, modifier_count: n, modifiers: constraints.modifiers, width: width, height: height, frames: 0i64, taken: -1i64,
-                         images: [NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE] };
+    List<int64>:modifiers = raw list_init::<int64>(raw at_least_one(n));
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { drop list_push(@modifiers, constraints.modifiers[k]); k = k + 1i64; }
+    pass (raw empty_pool(h, constraints.fourcc, move(modifiers), width, height));
+};
+func:at_least_one = int64(int64:n) pure never fails { pass is (n < 1i64) : 1i64 : n; };
+// One without any images yet.
+pub func:empty_pool = DmaBufSwapPool(int64:handle, int64:fourcc, move List<int64>:modifiers, int64:width, int64:height) never fails {
+    List<PoolImage>:images = raw list_init::<PoolImage>(MOST_POOL_IMAGES);
+    while (images.count < MOST_POOL_IMAGES) decreases (MOST_POOL_IMAGES - images.count) { drop list_push(@images, NO_IMAGE); }
+    pass DmaBufSwapPool{ handle: handle, fourcc: fourcc, modifiers: move(modifiers), width: width, height: height, frames: 0i64, taken: -1i64, images: move(images) };
 };
 // None at all.
 pub func:no_pool = DmaBufSwapPool() never fails {
-    pass DmaBufSwapPool{ handle: 0i64, fourcc: 0i64, modifier_count: 0i64, modifiers: [], width: 0i64, height: 0i64, frames: 0i64, taken: -1i64,
-                         images: [NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE] };
+    pass DmaBufSwapPool{ handle: 0i64, fourcc: 0i64, modifiers: raw list_init::<int64>(1i64), width: 0i64, height: 0i64, frames: 0i64, taken: -1i64, images: raw list_init::<PoolImage>(1i64) };
 };
 
 // Whether an image can be like that: its planes lie in the file, and the first has room for all rows.
 pub func:is_good_file = bool(DmaBufSwapPool->:p, DmaBufImage:f, int64:bytes) never fails {
     bool:offered = false;
     int64:i = 0i64;
-    while ((i < p.modifier_count) && (i < MOST_MODIFIERS)) decreases (MOST_MODIFIERS - i) { offered = (offered || (p.modifiers[i] == f.modifier)); i = i + 1i64; }
+    while (i < p.modifiers.count) decreases (p.modifiers.count - i) { offered = (offered || (p.modifiers[i] == f.modifier)); i = i + 1i64; }
     if ((!offered) || (f.plane_count < 1i64) || (f.plane_count > 4i64) || (f.width < 1i64) || (f.width > 65535i64) || (f.height < 1i64) || (f.height > 65535i64) || (bytes < 1i64)) { pass false; }
     i = 0i64;
     while (i < f.plane_count) decreases (f.plane_count - i) {
@@ -236,14 +243,14 @@ pub func:pool_image = DmaBufImage(DmaBufSwapPool->:p, int64:index) never fails {
 
 pub func:pool_destroy = NIL(DriverLink->:l, DmaBufSwapPool->:p) never fails {
     int64:i = 0i64;
-    while (i < MOST_POOL_IMAGES) decreases (MOST_POOL_IMAGES - i) { if (p.images[i].there) { drop destroy_image(l, p, i); } i = i + 1i64; }
+    while (i < p.images.count) decreases (p.images.count - i) { if (p.images[i].there) { drop destroy_image(l, p, i); } i = i + 1i64; }
     drop link_destroy(l, p.handle, HandleKind.Swapchain);
     pass NIL;
 };
 // After the driver is lost only the files are left.
 pub func:pool_close_files = NIL(DmaBufSwapPool->:p) never fails {
     int64:i = 0i64;
-    while (i < MOST_POOL_IMAGES) decreases (MOST_POOL_IMAGES - i) {
+    while (i < p.images.count) decreases (p.images.count - i) {
         if (p.images[i].there) { Result<NIL>:c = close((p.images[i].file.file =>! int32) =>! fd); if (c.is_error) { } p.images[i] = NO_IMAGE; }
         i = i + 1i64;
     }
