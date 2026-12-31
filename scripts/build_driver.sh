@@ -24,5 +24,10 @@ while [[ "${1:-}" == --* ]]; do
 done
 out="${1:-${NPKVULKAN_BUILD_DIR:-$HOME/.cache/npkvulkan/build}/$name}"
 mkdir -p "$(dirname "$out")"
-"${CC:-cc}" "${flags[@]}" -isystem "$SDK" -isystem driver/third_party driver/*.c -o "$out" -ldl
+# Whoever starts it meanwhile gets a whole one
+half="$(mktemp "$out.XXXXXX")"
+trap 'rm -f "$half"' EXIT
+"${CC:-cc}" "${flags[@]}" -isystem "$SDK" -isystem driver/third_party driver/*.c -o "$half" -ldl
+chmod 755 "$half"
+mv "$half" "$out"
 echo "$out"

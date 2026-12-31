@@ -199,7 +199,7 @@ for (name, c), (fault, at, _, _, data) in zip(tried, program.batch([], [(3, b"".
     # What was wrong isn't there, and all before it is
     before = program.batch([], [(3, b"".join(c[:-1]))])[0][4]
     assert FAULTS[fault] == name and at == len(c) - 1 and data == before, (name, FAULTS[fault], at, len(c))
-[(fault, size, *_), (full, *_)] = program.batch([], [(4, 1000, b""), (4, 30000, b"")])
+[(fault, size, *_), (full, *_)] = program.batch([], [(4, 1000, b""), (4, 120000, b"")])
 assert fault == 0 and size == 13 + 2 + 1000 * 5 + 1 and FAULTS[full] == "Full"
 program.no_floats()
 for level in "O0", "O2":

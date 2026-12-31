@@ -42,6 +42,7 @@ pub struct:TransientDesc = { int64:format; int64:second_format; int64:width; int
 pub struct:TransientImage = {
     TransientDesc:desc;
     int64:first; int64:last;            // the first and the last pass that uses it, or -1
+    bool:used;                          // by a pass that has been added
     int64:bytes; int64:align;           // what the driver says that it needs
     int64:offset;                       // its place in the memory for all of them, or -1
     int64:handle;                       // of an image that is like that, at this place
@@ -74,8 +75,8 @@ pub struct:RenderGraph = {
     int64:culled;                       // passes that were left out
 };
 
-pub fixed int64:MOST_PASSES = 1024i64;
-pub fixed int64:MOST_TRANSIENTS = 256i64;
+pub fixed int64:MOST_PASSES = 16384i64;
+pub fixed int64:MOST_TRANSIENTS = 1024i64;
 
 pub func:render_graph = RenderGraph() never fails {
     pass RenderGraph{ commands: raw cmd_encoder(), passes: raw list_init::<GraphPass>(32i64), uses: raw list_init::<GraphUse>(128i64), renderings: raw list_init::<Rendering>(16i64),
@@ -100,7 +101,7 @@ func:refuse = NIL(RenderGraph->:g, GraphFault:f) never fails { if (g.fault == Gr
 // An image for this frame alone. What is in it before the first pass that writes to it is nothing.
 pub func:transient_image = int64(RenderGraph->:g, TransientDesc:d) never fails {
     if (g.transients.count >= MOST_TRANSIENTS) { drop refuse(g, GraphFault.TooMuch); pass 0i64; }
-    drop list_push(@g.transients, TransientImage{ desc: d, first: -1i64, last: -1i64, bytes: 0i64, align: 1i64, offset: -1i64, handle: 0i64 });
+    drop list_push(@g.transients, TransientImage{ desc: d, first: -1i64, last: -1i64, used: false, bytes: 0i64, align: 1i64, offset: -1i64, handle: 0i64 });
     pass (0i64 - g.transients.count);
 };
 
@@ -137,6 +138,8 @@ pub func:pass_uses = NIL(RenderGraph->:g, GraphUse:u) never fails {
         i = i + 1i64;
     }
     drop list_push(@g.uses, u);
+    int64:t = raw transient_at(g, u.thing);
+    if (t >= 0i64) { g.transients[t].used = true; }
     g.passes[p].uses = g.passes[p].uses + 1i64;
     // What is written to something from outside of the frame is seen there
     if ((u.thing > 0i64) && ((u.access & ALL_WRITES) != 0i64)) { g.passes[p].keeps = true; }
@@ -161,6 +164,9 @@ pub func:pass_uses_buffer = NIL(RenderGraph->:g, int64:buffer_handle, int64:stag
     pass NIL;
 };
 
+// Whether what is outside of an area that is cleared doesn't matter: there is nothing yet in an image of this frame that no pass has used.
+func:is_all_new = bool(RenderGraph->:g, int64:thing) never fails { int64:t = raw transient_at(g, thing); pass (is (t < 0i64) : false : (!g.transients[t].used)); };
+
 // A pass that draws into these images. `covers` says that the area is all of them: what they are cleared to is then all that is left of what was there. Its commands go into `commands` until the pass ends.
 pub func:add_graphics_pass = NIL(RenderGraph->:g, int64:x, int64:y, int64:width, int64:height, fixed ColorTarget[]:colors, DepthTarget:depth, bool:covers) never fails {
     if (colors.len > MOST_COLORS) { drop refuse(g, GraphFault.TooMuch); pass NIL; }
@@ -171,12 +177,12 @@ pub func:add_graphics_pass = NIL(RenderGraph->:g, int64:x, int64:y, int64:width,
     while (i < colors.len) decreases (colors.len - i) {
         ColorTarget:c = colors[i];
         r.color[i] = c;
-        bool:nothing = (covers && ((c.what & 3i64) != RENDER_LOAD));
+        bool:nothing = ((covers || (raw is_all_new(g, c.image))) && ((c.what & 3i64) != RENDER_LOAD));
         drop pass_uses(g, GraphUse{ thing: c.image, is_image: true, level: 0i64, stages: STAGE_COLOR, access: ACCESS_COLOR_READ | ACCESS_COLOR_WRITE, layout: LAYOUT_ATTACHMENT, forget: nothing });
         i = i + 1i64;
     }
     if (depth.image != 0i64) {
-        bool:nothing = (covers && ((depth.what & 3i64) != RENDER_LOAD));
+        bool:nothing = ((covers || (raw is_all_new(g, depth.image))) && ((depth.what & 3i64) != RENDER_LOAD));
         drop pass_uses(g, GraphUse{ thing: depth.image, is_image: true, level: 0i64, stages: STAGE_EARLY_DEPTH | STAGE_LATE_DEPTH, access: ACCESS_DEPTH_READ | ACCESS_DEPTH_WRITE, layout: LAYOUT_ATTACHMENT,
                                     forget: nothing });
     }

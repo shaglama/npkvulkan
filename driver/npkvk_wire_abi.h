@@ -10,10 +10,10 @@
 /* The shared memory, as this side counts it: from behind the ring of the bridge. First the region of a call, then that of long answers, and the rest for pictures and numbers */
 
 #define NPKVK_SHM_BYTES            33554432
-#define NPKVK_CMD_AREA_BYTES       1048576
+#define NPKVK_CMD_AREA_BYTES       4194304
 #define NPKVK_RESP_AREA_BYTES      65536
-#define NPKVK_STAGING_AT           1114112  /* both together */
-#define NPKVK_MOST_BATCH_BYTES     1048320  /* a call has some words of its own */
+#define NPKVK_STAGING_AT           4259840  /* both together */
+#define NPKVK_MOST_BATCH_BYTES     4194048  /* a call has some words of its own */
 
 /* Things, outside of frames. `reply` is a place in the region for answers. */
 

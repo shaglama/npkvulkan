@@ -30,6 +30,7 @@ class Frame:
 
     def __init__(self):
         self.steps, self.passes, self.images, self.sampled, self.left = [], [], [], {}, []
+        self.touched = set()
 
     def step(self, what: int, *fields: int) -> None:
         self.steps += [what, len(fields), *fields]
@@ -42,15 +43,19 @@ class Frame:
     def begin(self, what: int, *fields: int, uses: list[tuple] = []) -> None:
         self.step(what, *fields)
         self.passes.append(list(uses))
+        self.touched |= {u[0] for u in uses}
 
     def draw(self, colors: list[tuple[int, int]], depth: tuple[int, int] = (0, 0), covers: bool = True) -> None:
-        uses = [(t, 1, 0, S["COLOR"], A["COLOR_READ"] | A["COLOR_WRITE"], L["ATTACHMENT"], covers and what & 3 != 0) for t, what in colors]
+        # Outside of the area there is nothing to be lost in an image that no pass has used
+        lost = lambda t, what: what & 3 != 0 and (covers or t < 0 and t not in self.touched)
+        uses = [(t, 1, 0, S["COLOR"], A["COLOR_READ"] | A["COLOR_WRITE"], L["ATTACHMENT"], lost(t, what)) for t, what in colors]
         if depth[0]:
-            uses.append((depth[0], 1, 0, DEPTH_STAGES, A["DEPTH_READ"] | A["DEPTH_WRITE"], L["ATTACHMENT"], covers and depth[1] & 3 != 0))
+            uses.append((depth[0], 1, 0, DEPTH_STAGES, A["DEPTH_READ"] | A["DEPTH_WRITE"], L["ATTACHMENT"], lost(*depth)))
         self.begin(2, covers, *depth, *(v for c in colors for v in c), uses=uses)
 
     def use(self, *use: int) -> None:
         self.step(5, *use)
+        self.touched.add(use[0])
         for i, u in enumerate(self.passes[-1]):
             if u[0] == use[0] and u[2] == use[2]:
                 assert u[5] == use[5]
@@ -107,7 +112,6 @@ def random_frame(rng: random.Random, sloppy: bool) -> Frame:
             if depths and rng.random() < 0.5:
                 t = rng.choice(depths)
                 depth = t, rng.choice([0, 1]) if t in written else 1
-            covers = covers or any(t < 0 and t not in written for t, _ in [*what, depth])
             f.draw(what, depth, covers)
             used |= {t for t, _ in what} | {depth[0]}
             stages = [S["FRAGMENT"], S["VERTEX"], S["FRAGMENT"] | S["VERTEX"]]
@@ -319,8 +323,8 @@ for steps, fault in [
     ([*draw(), 9, 0], "OutsidePass"), ([6, 0, 9, 0], "OutsidePass"), ([*draw(), *draw(), 6, 0, 9, 0], "OutsidePass"), ([5, 7, IMAGES[0], 1, 0, 1, 0, 1, 0, 9, 0], "OutsidePass"),
     ([*draw(5, 7, IMAGES[0], 1, 0, S["FRAGMENT"], A["SAMPLED_READ"], L["READ_ONLY"], 0), 6, 0, 9, 0], "TwoLayouts"), ([*draw(5, 7, -1, 1, 0, 128, 1 << 32, 1, 0), 6, 0, 9, 0], "BadThing"),
     ([*draw(5, 7, 0, 1, 0, 128, 1 << 32, 1, 0), 6, 0, 9, 0], "BadThing"), ([*draw(5, 7, outside(99), 1, 0, 128, 1 << 32, 1, 0), 6, 0, 9, 0], "BadThing"),
-    ([1, 6, *KINDS[0], *draw(5, 7, -1, 1, 0, 128, 1 << 32, L["READ_ONLY"], 0), 6, 0, 9, 0], "Unwritten"), ([*draw(8, 1, 64), 6, 0, 9, 0], "BadCommands"), ([1, 6, *KINDS[0]] * 257 + [9, 0], "TooMuch"),
-    ([3, 0, 6, 0] * 1025 + [9, 0], "TooMuch"), ([9, 0], "None")]:
+    ([1, 6, *KINDS[0], *draw(5, 7, -1, 1, 0, 128, 1 << 32, L["READ_ONLY"], 0), 6, 0, 9, 0], "Unwritten"), ([*draw(8, 1, 64), 6, 0, 9, 0], "BadCommands"), ([1, 6, *KINDS[0]] * 1025 + [9, 0], "TooMuch"),
+    ([3, 0, 6, 0] * 16385 + [9, 0], "TooMuch"), ([9, 0], "None")]:
     [(*_, data)] = program.batch([], [(0, struct.pack(f"<{len(steps) + 4}q", 10, 2, IMAGES[0], 1, *steps))])
     assert FAULTS[words(data)[0]] == fault and (fault == "None" or words(data)[4:6] == (0, 0)), (FAULTS[words(data)[0]], fault)
 

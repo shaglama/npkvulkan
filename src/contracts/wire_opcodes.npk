@@ -7,10 +7,10 @@ mod:wire_opcodes;
 // --- The shared memory, as this side counts it: from behind the ring of the bridge. First the region of a call, then that of long answers, and the rest for pictures and numbers
 
 pub fixed int64:SHM_BYTES = 33554432i64;
-pub fixed int64:CMD_AREA_BYTES = 1048576i64;
+pub fixed int64:CMD_AREA_BYTES = 4194304i64;
 pub fixed int64:RESP_AREA_BYTES = 65536i64;
-pub fixed int64:STAGING_AT = 1114112i64;                // both together
-pub fixed int64:MOST_BATCH_BYTES = 1048320i64;          // a call has some words of its own
+pub fixed int64:STAGING_AT = 4259840i64;                // both together
+pub fixed int64:MOST_BATCH_BYTES = 4194048i64;          // a call has some words of its own
 
 // --- Things, outside of frames. `reply` is a place in the region for answers.
 
