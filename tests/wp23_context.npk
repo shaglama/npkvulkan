@@ -479,6 +479,46 @@ func:video_plane = buffer(YcbcrDesc:d, int64:plane) never fails {
     }
     pass b;
 };
+// Eight quads in a row, each with a block of numbers of its own, and a ninth block, which there isn't.
+async func:blocks = NIL(VulkanContext->:c) {
+    VkSwapchainId:w = relay (await vk_surface_offscreen(c, 8i64, 1i64));
+    LayoutDesc:a = raw layout_desc(8i64, IN_VERTEX, false);
+    discard(raw add_binding(@a, 0i64, TYPE_STORAGE, IN_VERTEX));
+    VkLayoutId:l = relay (await vk_create_layout(c, @a));
+    GraphicsPipelineDesc:g = raw quad_pipeline(raw layout_handle(l), raw quad_vertex(), raw block_fragment(), FORMAT_B8G8R8A8_UNORM, BLEND_NONE);
+    VkPipelineId:p = relay (await vk_create_pipeline(c, @g));
+    FrameTarget:t = relay (await begin_surely(c, w));
+    Quads:q = raw quads();
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { drop quad(@q, i, 0i64, 1i64, 1i64, 0i64, WHITE, 0i64, 0i64); i = i + 1i64; }
+    Staged:r = relay (await vk_stage(c, q.bytes[0i64...q.bytes.count], 64i64));
+    ColorTarget[1]:k = [raw clear_to(t.image, 0u32, 0u32, 0u32, 0u32)];
+    drop add_graphics_pass(@c.graph, 0i64, 0i64, 8i64, 1i64, k[0i64...1i64], NO_DEPTH, true);
+    drop cmd_viewport(@c.graph.commands, 0i64, 0i64, 8i64, 1i64, 0i64, 0i64, 8i64, 1i64);
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        Quads:n = raw quads();
+        drop put_word(@n, raw bits_of(128i64 * i));
+        drop put_word(@n, raw bits_of(1024i64 - (128i64 * i)));
+        drop put_word(@n, 0u32);
+        drop put_word(@n, raw bits_of(1024i64));
+        int64:place = relay vk_frame_block(c, n.bytes[0i64...n.bytes.count]);
+        drop draw_quads(c, p, r, i, 1i64, 8i64, 1i64);
+        drop cmd_bind_frame(@c.graph.commands, place);
+        drop draw_quads(c, p, r, i, 1i64, 8i64, 1i64);
+        i = i + 1i64;
+    }
+    uint8[4]:more = [];
+    Result<int64>:ninth = vk_frame_block(c, more[0i64...4i64]);
+    drop end_pass(@c.graph);
+    discard(relay (await vk_submit_and_present(c, w, ALL_OF_IT[0i64...0i64])));
+    buffer:got = buffer_new(32i64);
+    relay (await vk_readback_frame(c, w, got[0i64...32i64]));
+    discard(raw write_full(STDOUT, got[0i64...32i64]));
+    drop say(is (ninth.is_error) : "eight and no more" : "nine");
+    relay (await check_quiet(c));
+    pass NIL;
+};
 async func:video = NIL(VulkanContext->:c) {
     int64:n = 0i64;
     VkSwapchainId:w = relay (await vk_surface_offscreen(c, 128i64, 64i64));
@@ -858,6 +898,7 @@ async func:with_context = int64(cstring[]:argv, string:mode, int64:number, int64
     VkInitDesc:d = raw init_desc(raw text_of(argv, 1i64));
     d.gen_seed = seed;
     d.cache_dir = raw text_of(argv, 6i64);
+    d.frame_blocks = 8i64;
     if ((raw number_of(raw text_of(argv, 5i64))) == 3i64) { d.most_version = VULKAN_1_3; }
     d.env = raw driver_env();
     int64:i = 7i64;
@@ -878,6 +919,7 @@ async func:with_context = int64(cstring[]:argv, string:mode, int64:number, int64
         (115u8) { done = await sums(@c); },
         (104u8) { done = await helpers(@c); },
         (118u8) { done = await video(@c); },
+        (98u8) { done = await blocks(@c); },
         (101u8) { done = await cost(@c, number); },
         (99u8) { done = await churn(@c, number + 1i64); },
         (119u8) { done = await window(@c, number, 200i64, 100i64); },

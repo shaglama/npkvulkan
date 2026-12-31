@@ -101,6 +101,7 @@
 #define NPKVK_TYPE_SAMPLED_IMAGE   3
 #define NPKVK_TYPE_STORAGE_IMAGE   4
 #define NPKVK_TYPE_IMAGE_AND_SAMPLER 5
+#define NPKVK_TYPE_SAMPLER         6
 
 #define NPKVK_YCBCR_709            2  /* matrices, by Vulkan's numbers */
 #define NPKVK_YCBCR_601            3

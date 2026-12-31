@@ -141,6 +141,12 @@ for n in range(28):
         # lavapipe mixes 8 bits with weights of 8 bits, and the matrix makes twice as much of what is lost
         assert off <= (2 if n >= 12 else 1), (n, "shader" if side else "sampler", off, np.argwhere(np.abs(shots[n][:, 64 * side:][:, :64] - ideal).max(-1) > 1.01)[:4])
 
+# --- Blocks of numbers for a frame: one for each of eight quads
+out = run("blocks")
+row = np.frombuffer(out[:32], np.uint8).reshape(8, 4)
+assert np.abs(row - np.array([[0, round(255 * (1 - i / 8)), round(255 * i / 8), 255] for i in range(8)])).max() <= 1, row
+assert out[32:].decode().split("\n")[0] == "eight and no more" and QUIET in out[32:].decode(), out[32:]
+
 # --- Windows (AT-VK-19, AT-VK-20)
 colour = lambda n: bytes(round(v * 4 * 255 / 1024) for v in (n * 20 % 256, n * 90 % 256, n * 50 % 256))
 server = Server()

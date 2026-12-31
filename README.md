@@ -128,7 +128,7 @@ Everything runs on Mesa's `lavapipe`, a Vulkan device on the CPU, and under Khro
 | Barriers | 90,000 uses of buffers and images, and 28,000 passes of random graphs, played through by Vulkan's rules for each stage alone: never one too few, and never one more for a single thing |
 | Windows | What the X server has in a window is what was drawn, through sizes that change; a window that goes first costs only its surface |
 | Images for others | Another mapping of the same file has the same pixels |
-| The driver alone | Built with the address and undefined behaviour sanitizers: 107 calls with one wrong command do nothing at all, and 1,200 frames that are changed at random end nothing |
+| The driver alone | Built with the address and undefined behaviour sanitizers: 110 calls with one wrong command do nothing at all, and 1,200 frames that are changed at random end nothing |
 | Lost drivers | Crashes, hangs, a spoiled ring, a lost device and 15 answers that can't be true are found out, leave no file and no memory behind, and the next context draws the same picture |
 | SPIR-V | 7,200 modules that are changed at random: none is taken that Khronos' `spirv-val` refuses for its structure |
 | Proofs | NIKOS, on 10 harnesses that give any numbers to whatever reads from the driver, to memory, places and matrices: no fault of memory and no undefined operation. Nitpick's own traps are not a part of that |

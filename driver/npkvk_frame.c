@@ -147,7 +147,7 @@ static bool check_push(const int64_t *f, int64_t n) {
     return true;
 }
 
-/* how many; for each binding and type, buffer or image, offset, bytes, sampler */
+/* how many; for each binding and type, buffer, image or sampler, offset, bytes, sampler of an image */
 static bool check_descriptors(const int64_t *f, int64_t n) {
     if (!has_pipeline()) return false;
     if (n < 1 || !IN(f[0], 1, NPKVK_MOST_PUSHED) || n != 1 + 5 * f[0])
@@ -168,6 +168,10 @@ static bool check_descriptors(const int64_t *f, int64_t n) {
             if ((uint64_t)d[2] % (uniform ? l->minUniformBufferOffsetAlignment : l->minStorageBufferOffsetAlignment) ||
                 (uint64_t)d[3] > (uniform ? l->maxUniformBufferRange : l->maxStorageBufferRange))
                 return refuse("a buffer at %lld", (long long)d[2]);
+        } else if (type == NPKVK_TYPE_SAMPLER) {
+            const struct thing *s = find(d[1], SAMPLER);
+            if (!s) return false;
+            if (s->s.format) return refuse("a sampler of video has to come with its image");
         } else {
             const struct thing *t = image_for(d[1], type == NPKVK_TYPE_STORAGE_IMAGE ? VK_IMAGE_USAGE_STORAGE_BIT
                                                                                      : VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -498,6 +502,7 @@ static int do_descriptors(VkCommandBuffer c, const int64_t *f) {
         [NPKVK_TYPE_SAMPLED_IMAGE] = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         [NPKVK_TYPE_STORAGE_IMAGE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         [NPKVK_TYPE_IMAGE_AND_SAMPLER] = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        [NPKVK_TYPE_SAMPLER] = VK_DESCRIPTOR_TYPE_SAMPLER,
     };
     for (int64_t i = 0; i < f[0]; i++) {
         const int64_t *d = f + 1 + 5 * i;
@@ -510,6 +515,9 @@ static int do_descriptors(VkCommandBuffer c, const int64_t *f) {
         if (type == NPKVK_TYPE_UNIFORM || type == NPKVK_TYPE_STORAGE) {
             buffers[i] = (VkDescriptorBufferInfo){t->b.buffer, (VkDeviceSize)d[2], (VkDeviceSize)d[3]};
             writes[i].pBufferInfo = &buffers[i];
+        } else if (type == NPKVK_TYPE_SAMPLER) {
+            images[i] = (VkDescriptorImageInfo){.sampler = t->s.sampler};
+            writes[i].pImageInfo = &images[i];
         } else {
             const bool stored = type == NPKVK_TYPE_STORAGE_IMAGE;
             const struct thing *s = type == NPKVK_TYPE_IMAGE_AND_SAMPLER ? the(d[4]) : NULL;

@@ -160,7 +160,7 @@ pub func:cmd_push_constants = NIL(CmdEncoder->:e, int64:offset, fixed uint8[]:by
     pass NIL;
 };
 
-// Something that a shader reads or writes: a part of a buffer, or an image, with a sampler where the type wants one.
+// Something that a shader reads or writes: a part of a buffer, an image, with a sampler where the type wants one, or a sampler alone.
 #[derive(Copy)]
 pub struct:PushedDescriptor = { int64:binding; int64:type; int64:thing; int64:offset; int64:bytes; int64:sampler; };       // `offset` of an image: 1 or 2 for one of its planes, else 0
 
@@ -171,7 +171,7 @@ pub func:cmd_push_descriptors = NIL(CmdEncoder->:e, fixed PushedDescriptor[]:all
     while (i < all.len) decreases (all.len - i) {
         PushedDescriptor:d = all[i];
         bool:buffer_type = ((d.type == TYPE_UNIFORM) || (d.type == TYPE_STORAGE));
-        bool:good = ((d.binding >= 0i64) && (d.binding < MOST_PUSHED) && (d.thing != 0i64) && (d.type >= TYPE_UNIFORM) && (d.type <= TYPE_IMAGE_AND_SAMPLER) && (raw is_place(d.offset)) && (raw is_place(d.bytes))
+        bool:good = ((d.binding >= 0i64) && (d.binding < MOST_PUSHED) && (d.thing != 0i64) && (d.type >= TYPE_UNIFORM) && (d.type <= TYPE_SAMPLER) && (raw is_place(d.offset)) && (raw is_place(d.bytes))
                      && ((!buffer_type) || (d.bytes > 0i64)) && ((d.type != TYPE_IMAGE_AND_SAMPLER) || (d.sampler != 0i64)));
         if (!(raw needs(e, good))) { pass NIL; }
         i = i + 1i64;

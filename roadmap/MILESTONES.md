@@ -11,7 +11,7 @@ that isn't coherent, tilings of shared images, or `VK_EXT_device_fault`, is writ
 | `AT-VK-03` | Ten harnesses and the seed are SAFE, without unproven checks | `wp06`, `wp08`, `wp09`, `wp12`, `wp15`, `wp22`, `wp32` |
 | `AT-VK-04` | The driver builds with `-Wall -Wextra -Werror` of Khronos' 15 headers and `npkdrv.h` alone | `wp05_driver.py` |
 | `AT-VK-05` | Vulkan 1.4, and 1.3 with the extensions that became a part of it, give the same picture; of 2,404 descriptions of a device those are believed that can be true | `wp05_driver.py`, `wp06_bridge.py`, `wp23_context.py` |
-| `AT-VK-06` | 107 calls with one wrong command do nothing at all, under the address and undefined behaviour sanitizers; so do 1,200 frames that are changed at random, or they are drawn | `wp05_driver.py` |
+| `AT-VK-06` | 110 calls with one wrong command do nothing at all, under the address and undefined behaviour sanitizers; so do 1,200 frames that are changed at random, or they are drawn | `wp05_driver.py` |
 | `AT-VK-07` | The shared memory is sealed, its parts don't overlap, files that come are not for other programs | `wp06_bridge.py` |
 | `AT-VK-08`, `AT-VK-09` | 256,602 places are given without a common byte, and every piece is whole again; buffers and images are never in one piece | `wp08_memory.py` |
 | `AT-VK-10` | 20,009 spans are flushed in whole atoms and never beyond their piece; 29,863 pieces of rings are free when they are given | `wp08_memory.py`, `wp09_upload.py` |

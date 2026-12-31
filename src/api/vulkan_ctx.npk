@@ -33,14 +33,15 @@ pub struct:VkInitDesc = {
     int64:gen_seed;                     // 0 at first; after a loss vk_next_seed of the context before
     string:cache_dir;                   // for what the device has compiled, or ""
     DriverEnv:env;
-    int64:frame_block;                  // how many bytes of numbers are the same for all shaders of a frame
+    int64:frame_block;                  // bytes of numbers for the shaders of a frame, for vk_frame_block
+    int64:frame_blocks;                 // and how many of these a frame can have
 };
 // What most programs want: the driver gets those of this program's variables that concern it.
 pub func:init_desc = VkInitDesc(string:driver_path) never fails {
     DriverEnv:env = raw driver_env();
     drop env_of_this_program(@env);
     pass VkInitDesc{ driver_path: string_concat(driver_path, ""), deadlines: DEFAULT_DEADLINES, limits: DEFAULT_VK_LIMITS, most_version: VULKAN_1_4, display_dev: 0i64, x11_visual: 0i64, gen_seed: 0i64,
-                     cache_dir: "", env: move(env), frame_block: 256i64 };
+                     cache_dir: "", env: move(env), frame_block: 256i64, frame_blocks: 1i64 };
 };
 
 #[derive(Copy)]
@@ -75,7 +76,7 @@ pub struct:VulkanContext = {
     int64:ring_buffer;
     List<PendingCopy>:copies;
     int64:blocks;                       // the buffer with the numbers of the last 16 frames
-    int64:block_bytes;
+    int64:block_bytes; int64:frame_blocks; int64:blocks_taken;
     int64:frame_number;
     BindlessTextureTable:table;
     int64[4]:samplers;
@@ -483,13 +484,14 @@ pub async func:vk_stage = Staged(VulkanContext->:c, fixed uint8[]:bytes, int64:a
     fail EVkFailed;
 };
 
-// The numbers that are the same for all shaders of this frame, as set 0, binding 0. What to give to cmd_bind_frame.
+// Numbers for shaders of this frame, as set 0, binding 0. What to give to cmd_bind_frame, for whatever is drawn after it. There are `frame_blocks` of these for each frame.
 pub func:vk_frame_block = int64(VulkanContext->:c, fixed uint8[]:bytes) {
     relay alive(c);
-    if ((bytes.len < 1i64) || (bytes.len > c.block_bytes) || ((raw staging_left(@c.link.driver.slab)) < bytes.len + 8i64)) { fail EVkBadUse; }
+    if ((bytes.len < 1i64) || (bytes.len > c.block_bytes) || (c.blocks_taken >= c.frame_blocks) || ((raw staging_left(@c.link.driver.slab)) < bytes.len + 8i64)) { fail EVkBadUse; }
     int64:at = raw alloc_ring_batch_slice(@c.link.driver.slab, bytes.len, 8i64);
     discard(raw put_shared(@c.link.driver.bridge, at, bytes));
-    int64:place = (c.frame_number & 15i64) * c.block_bytes;
+    int64:place = (((c.frame_number & 15i64) * c.frame_blocks) + c.blocks_taken) * c.block_bytes;
+    c.blocks_taken = c.blocks_taken + 1i64;
     drop cmd_stage(@c.link.now, at, bytes.len, c.blocks, place);
     pass place;
 };
@@ -902,6 +904,7 @@ func:open_frame = NIL(VulkanContext->:c, int64:surface) never fails {
     c.in_surface = surface;
     c.pipelines.in_frame = true;
     c.frame_number = c.frame_number + 1i64;
+    c.blocks_taken = 0i64;
     c.transients.frame = c.transients.frame + 1i64;
     pass NIL;
 };
@@ -1228,7 +1231,7 @@ pub fixed int64:SAMPLER_LINEAR_REPEAT = 3i64;
 async func:furnish = NIL(VulkanContext->:c) {
     relay (await seed_pipeline_cache(c));
     relay (await new_ring(c, c.limits.staging_bytes));
-    VkBufferId:blocks = relay (await vk_create_buffer(c, 16i64 * c.block_bytes, BUFFER_UNIFORM, BufferHome.Mapped));
+    VkBufferId:blocks = relay (await vk_create_buffer(c, 16i64 * (c.frame_blocks * c.block_bytes), BUFFER_UNIFORM, BufferHome.Mapped));
     c.blocks = raw buffer_handle(blocks);
     int64[4]:f = [0i64, c.blocks, 0i64, c.block_bytes];
     // The buffer has to have its memory before the set can have the buffer
@@ -1256,14 +1259,14 @@ async func:furnish = NIL(VulkanContext->:c) {
     pass NIL;
 };
 
-func:bare_context = VulkanContext(move DriverSupervisor:d, VkLimits:wanted, int64:seed, int64:frame_block, move string:cache_dir) never fails {
+func:bare_context = VulkanContext(move DriverSupervisor:d, VkLimits:wanted, int64:seed, int64:frame_block, int64:frame_blocks, move string:cache_dir) never fails {
     int64:align = d.caps.min_uniform_align;
     int64:block = is (frame_block < 16i64) : 16i64 : (is (frame_block > 16384i64) : 16384i64 : frame_block);
     VkLimits:limits = wanted;
     if (limits.frames < 1i64) { limits.frames = 1i64; }
     if (limits.frames > 6i64) { limits.frames = 6i64; }
     pass VulkanContext{ link: raw driver_link(move(d), is (seed < 1i64) : 1i64 : seed), limits: limits, memory: raw gpu_memory(limits.slab_bytes), infos: raw list_init::<ThingInfo>(64i64),
-                        ring: raw upload_ring(256i64), ring_buffer: 0i64, copies: raw list_init::<PendingCopy>(16i64), blocks: 0i64, block_bytes: (block + align - 1i64) & ~(align - 1i64), frame_number: 0i64,
+                        ring: raw upload_ring(256i64), ring_buffer: 0i64, copies: raw list_init::<PendingCopy>(16i64), blocks: 0i64, block_bytes: (block + align - 1i64) & ~(align - 1i64), frame_blocks: is (frame_blocks < 1i64) : 1i64 : (is (frame_blocks > 256i64) : 256i64 : frame_blocks), blocks_taken: 0i64, frame_number: 0i64,
                         table: raw texture_table(1i64, 0i64), samplers: [], pipelines: raw pipeline_registry(), cache_dir: move(cache_dir), cache_bytes: 0i64, graph: raw render_graph(),
                         transients: raw transient_pool(), heap: 0i64, heap_bytes: 0i64, heap_types: 0i64, out: raw cmd_encoder(), in_frame: false, in_surface: -1i64,
                         surfaces: [raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(),
@@ -1279,7 +1282,7 @@ pub async func:vk_init = VulkanContext(VkInitDesc->:desc) {
     if (desc.x11_visual > 0i64) { drop env_add_number(@desc.env, "NPKVK_X11_VISUAL", desc.x11_visual); }
     drop env_add_number(@desc.env, "NPKVK_GPU_WAIT_MS", desc.deadlines.gpu_wait_ms);
     DriverSupervisor:d = relay (await spawn_vk_driver(p, desc.deadlines, desc.most_version, @desc.env));
-    VulkanContext:c = raw bare_context(move(d), desc.limits, desc.gen_seed, desc.frame_block, string_concat(desc.cache_dir, ""));
+    VulkanContext:c = raw bare_context(move(d), desc.limits, desc.gen_seed, desc.frame_block, desc.frame_blocks, string_concat(desc.cache_dir, ""));
     Result<NIL>:r = await furnish(@c);
     if (r.is_error) {
         Error:why = r.err;

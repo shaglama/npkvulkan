@@ -98,6 +98,7 @@ pub fixed int64:TYPE_STORAGE = 2i64;
 pub fixed int64:TYPE_SAMPLED_IMAGE = 3i64;
 pub fixed int64:TYPE_STORAGE_IMAGE = 4i64;
 pub fixed int64:TYPE_IMAGE_AND_SAMPLER = 5i64;
+pub fixed int64:TYPE_SAMPLER = 6i64;
 
 pub fixed int64:YCBCR_709 = 2i64;                       // matrices, by Vulkan's numbers
 pub fixed int64:YCBCR_601 = 3i64;

@@ -274,6 +274,13 @@ by_matrix, by_hand = (s.graphics(look, quad_vertex, pushed_fragment, BGRA) for l
 look_at = lambda pipeline, image, plane, sampler: [*cmd("BIND_PIPELINE", pipeline), *cmd("PUSH_DESCRIPTORS", 1, 1 | W["TYPE_IMAGE_AND_SAMPLER"] << 32, image, plane, 0, sampler)]
 for right in look_at(by_matrix, video, 0, matrix), look_at(by_hand, video, 1, plain), look_at(by_hand, video, 2, plain), look_at(by_hand, t["picture"], 0, plain):
     d.good(right, frame=True)
+# An image and a sampler that are pushed apart, as WGSL has them
+apart = s.new()
+d.good(cmd("CREATE_LAYOUT", apart, 8, W["IN_VERTEX"], 0, 3, 0, *(W[f"TYPE_{of}"] | i << 16 | W[f"IN_{where}"] << 32 for i, (of, where) in enumerate([("STORAGE", "VERTEX"), ("SAMPLED_IMAGE", "FRAGMENT"), ("SAMPLER", "FRAGMENT")]))))
+by_parts = s.graphics(apart, quad_vertex, colour_fragment, BGRA)
+parts = lambda image, plane, sampler: [*cmd("BIND_PIPELINE", by_parts), *cmd("PUSH_DESCRIPTORS", 2, 1 | W["TYPE_SAMPLED_IMAGE"] << 32, image, plane, 0, 0, 2 | W["TYPE_SAMPLER"] << 32, sampler, 0, 0, 0)]
+d.good(parts(t["picture"], 0, plain), frame=True)
+d.good(parts(video, 2, plain), frame=True)
 wrong: list[tuple[str, list[int]]] = [
     ("bad handle", cmd("DESTROY", handle(9999))), ("bad handle", cmd("DESTROY", handle(1, 2))), ("bad handle", cmd("DESTROY", handle(70000))), ("bad handle", cmd("DESTROY", 0)),
     ("bad handle", cmd("CREATE_SAMPLER", handle(1), 0, 0, 0)), ("bad handle", cmd("CREATE_SAMPLER", handle(65536), 0, 0, 0)), ("bad handle", cmd("CREATE_SAMPLER", handle(500, 0), 0, 0, 0)),
@@ -285,7 +292,7 @@ wrong: list[tuple[str, list[int]]] = [
     ("no second format", cmd("CREATE_IMAGE", handle(500), BGRA, 8, 8, 1, 4, 9, REPLY)), ("no image for", cmd("CREATE_IMAGE", handle(500), D32, 8, 8, 1, 16, 0, REPLY)),
     ("no memory".replace("no ", "of "), cmd("ALLOC_MEMORY", handle(500), 0, 0, 0, 0)), ("bytes of memory", cmd("ALLOC_MEMORY", handle(500), 64, 32, 0, 0)), ("needs none", cmd("ALLOC_MEMORY", handle(500), 64, 0, t["layout"], 0)),
     ("memory already", cmd("BIND_BUFFER", t["quads"], handle(2), 0)), ("fields", cmd("CREATE_LAYOUT", handle(500), 0, 0, 0, 2, 0, 1)), ("push constants", cmd("CREATE_LAYOUT", handle(500), 260, 1, 0, 0, 0)),
-    ("push constants", cmd("CREATE_LAYOUT", handle(500), 6, 1, 0, 0, 0)), ("no such binding", cmd("CREATE_LAYOUT", handle(500), 0, 0, 0, 1, 0, 6 | 1 << 32)),
+    ("push constants", cmd("CREATE_LAYOUT", handle(500), 6, 1, 0, 0, 0)), ("no such binding", cmd("CREATE_LAYOUT", handle(500), 0, 0, 0, 1, 0, 7 | 1 << 32)),
     ("no such binding", cmd("CREATE_LAYOUT", handle(500), 0, 0, 0, 2, 0, 1 | 1 << 32, 2 | 1 << 32)), ("no shader", cmd("CREATE_COMPUTE", handle(500), t["layout"], STAGING + 100000, 64, REPLY)),
     ("shared memory", cmd("CREATE_COMPUTE", handle(500), t["layout"], SHM - 16, 64, REPLY)), ("shared memory", cmd("CREATE_COMPUTE", handle(500), t["layout"], 0, 64, REPLY)),
     ("no place", cmd("TABLE_IMAGE", 4095, t["picture"], 2)), ("to be sampled", cmd("TABLE_IMAGE", 1, t["target"], 1)), ("no place", cmd("TABLE_SAMPLER", 4, t["sampler"], 1)),
@@ -308,6 +315,7 @@ wrong: list[tuple[str, list[int]]] = [
     ("0 times", cmd("READ_TIMES", 0, REPLY)),
     *(("no way to look", look_at(*look)) for look in [(by_matrix, video, 1, matrix), (by_matrix, video, 0, plain), (by_hand, video, 0, plain), (by_hand, video, 3, plain), (by_hand, video, 0, matrix), (by_hand, t["picture"], 1, plain),
                                                       (by_hand, t["picture"], 0, matrix), (by_matrix, t["picture"], 0, matrix)]),
+    ("come with its image", parts(t["picture"], 0, matrix)), ("of kind 2, not 3", parts(t["picture"], 0, t["picture"])), ("no way to look", parts(video, 0, plain)),
     ("a plane at a time", cmd("COPY_TO_IMAGE", t["texels"], 0, 16, video, 0, 0, 0, 16, 8)), ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 16, video, 0, 0, 0, 16, 8)),
     ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 16, video, 2, 0, 0, 16, 4)), ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 16, video, 1, 0, 1, 16, 8)), ("not in plane", cmd("COPY_TO_PLANE", t["texels"], 0, 8, t["picture"], 1, 0, 0, 8, 8)),
     ("pixels at", cmd("COPY_TO_PLANE", t["texels"], 2, 16, video, 1, 0, 0, 16, 8)), ("to be sampled", cmd("TABLE_IMAGE", 1, video, 1)), ("with planes", cmd("CREATE_IMAGE", handle(500), NV12, 15, 8, 1, 4, 0, REPLY)),
@@ -321,7 +329,7 @@ for why, one in wrong:
         d.batch(before, after, one, frame=True)
         others.append((why, one))
     except Refused as r:
-        if not (why in str(r) and f"command { {'still open': 3, 'no viewport': 5, 'no way to look': 3}.get(why, 2)} " in str(r)):
+        if not (why in str(r) and f"command { {'still open': 3, 'no viewport': 5, 'no way to look': 3, 'come with its image': 3, 'of kind 2, not 3': 3}.get(why, 2)} " in str(r)):
             others.append((why, str(r)))
 assert not others, others
 for why, call in [("no such call", lambda: d.call(4)), ("not in their place", lambda: d.call(1, 5)), ("whole words", lambda: d.call(1, b"1234567", 0)), ("is at", lambda: d.call(1, b"", 1)),

@@ -568,6 +568,7 @@ static const VkDescriptorType TYPES[] = {
     [NPKVK_TYPE_SAMPLED_IMAGE] = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
     [NPKVK_TYPE_STORAGE_IMAGE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     [NPKVK_TYPE_IMAGE_AND_SAMPLER] = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    [NPKVK_TYPE_SAMPLER] = VK_DESCRIPTOR_TYPE_SAMPLER,
 };
 #define ALL_STAGES (NPKVK_IN_VERTEX | NPKVK_IN_FRAGMENT | NPKVK_IN_COMPUTE)
 
@@ -584,7 +585,7 @@ static bool check_layout(const int64_t *f, int64_t n) {
     for (int64_t i = 0; i < f[4]; i++) {
         uint64_t w = (uint64_t)f[6 + i];
         uint32_t type = w & 0xff, number = w >> 16 & 0xffff, stages = (uint32_t)(w >> 32);
-        if (!IN(type, 1, 5) || (w >> 8 & 0xff) || number >= NPKVK_MOST_PUSHED || !stages || (stages & ~ALL_STAGES) ||
+        if (!IN(type, 1, 6) || (w >> 8 & 0xff) || number >= NPKVK_MOST_PUSHED || !stages || (stages & ~ALL_STAGES) ||
             (taken >> number & 1))
             return refuse("no such binding %u of type %u", number, type);
         taken |= 1u << number;

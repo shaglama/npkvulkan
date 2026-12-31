@@ -230,6 +230,22 @@ pub func:pushed_fragment = List<uint32>() never fails {
     uint32[4]:interface = [picture, colour, where_in, out];
     pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...4i64]));
 };
+// The colour that is the first number of the frame's block, set 0, binding 0.
+pub func:block_fragment = List<uint32>() never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    Types:t = raw types_of(@b);
+    uint32[1]:members = [t.vec4];
+    uint32[1]:offsets = [0u32];
+    uint32:block = raw op_type_block(@b, members[0i64...1i64], offsets[0i64...1i64]);
+    uint32:numbers = raw op_resource(@b, CLASS_UNIFORM, block, 0u32, 0u32);
+    uint32:out = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    drop op_label(@b, raw new_id(@b));
+    uint32:at = raw op2(@b, SPV_ACCESS_CHAIN, raw op_type_pointer(@b, CLASS_UNIFORM, t.vec4), numbers, raw op_const_u32(@b, 0u32));
+    drop effect2(@b, SPV_STORE, out, raw op1(@b, SPV_LOAD, t.vec4, at));
+    uint32[2]:interface = [numbers, out];
+    pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...2i64]));
+};
 // Colours of two planes, bindings 1 and 2 of set 2, by a matrix whose twelve numbers are given; the second plane is shifted.
 pub func:planes_fragment = List<uint32>(uint32[12]:rows, uint32:shift_x, uint32:shift_y) never fails {
     SpirvBuilder:b = raw spirv_builder();

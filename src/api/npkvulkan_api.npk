@@ -6,7 +6,7 @@ pub use "../bridge/driver_supervisor.npk".{DriverEnv, driver_env, env_add, env_a
 pub use "../bridge/telemetry_fault.npk".*;
 pub use "../contracts/handles.npk".{VkBufferId, VkImageId, VkSamplerId, VkLayoutId, VkPipelineId, VkSwapchainId, GpuHandle, pack_handle, unpack_handle};
 pub use "../contracts/types_limits.npk".*;
-pub use "../contracts/wire_opcodes.npk".{RENDER_LOAD, RENDER_CLEAR, RENDER_ANYTHING, RENDER_FORGET, RENDER_SECOND, TYPE_UNIFORM, TYPE_STORAGE, TYPE_SAMPLED_IMAGE, TYPE_STORAGE_IMAGE, TYPE_IMAGE_AND_SAMPLER,
+pub use "../contracts/wire_opcodes.npk".{RENDER_LOAD, RENDER_CLEAR, RENDER_ANYTHING, RENDER_FORGET, RENDER_SECOND, TYPE_UNIFORM, TYPE_STORAGE, TYPE_SAMPLED_IMAGE, TYPE_STORAGE_IMAGE, TYPE_IMAGE_AND_SAMPLER, TYPE_SAMPLER,
                                           IN_VERTEX, IN_FRAGMENT, IN_COMPUTE, BLEND_NONE, BLEND_OVER, BLEND_TWO_COLORS, BLEND_ADD, BLEND_CLEAR, COMPARE_ALWAYS, COMPARE_LESS, COMPARE_GREATER_EQUAL, PIPE_STRIP,
                                           PIPE_DEPTH_WRITE, PIPE_CULL_BACK, PIPE_ROBUST};
 pub use "../encode/cmd_stream.npk".*;

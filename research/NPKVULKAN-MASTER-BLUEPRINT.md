@@ -263,7 +263,7 @@ The shapes below fix what the presentation and recovery text of §4.1, §4.4 and
 ```text
 VkDeadlines   { handshake_ms, device_ms, pipeline_ms, call_ms, gpu_wait_ms }        defaults 10000, 10000, 30000, 2000, 100
 VkInitDesc    { driver_path, deadlines, limits, most_version, display_dev (dev_t or 0), x11_visual (or 0),
-                gen_seed (0 on first start; vk_next_seed of the lost context on a restart), cache_dir, env (allowlisted pairs), frame_block }
+                gen_seed (0 on first start; vk_next_seed of the lost context on a restart), cache_dir, env (allowlisted pairs), frame_block, frame_blocks }
 PresentOutcome  Presented | Suboptimal | OutOfDate | SurfaceLost | TimedOut | NoFreeImage | Skipped
 DmaBufConstraints { fourcc, modifiers[<= 64], modifier_count }
 DmaBufImage   { file (owned by the pool), fourcc, modifier, width, height, plane_count, offset[4], pitch[4] }
@@ -276,7 +276,7 @@ vk_create_pipeline(ctx, desc)            vk_create_compute_pipeline          vk_
 vk_flush_pipeline_cache(ctx)
 vk_upload_image_region(ctx, image, level, x, y, width, height, bytes, stride)           vk_upload_buffer(ctx, buffer, offset, bytes)
 vk_stage(ctx, bytes, align)              -> Staged { buffer, offset, bytes }            bytes that shaders read in place, for one frame
-vk_frame_block(ctx, bytes)               -> offset for cmd_bind_frame                   the numbers of set 0, binding 0
+vk_frame_block(ctx, bytes)               -> offset for cmd_bind_frame                   the numbers of set 0, binding 0; frame_blocks of them a frame
 vk_surface_x11(ctx, window_xid, width, height, newest)   vk_surface_dmabuf(ctx, constraints, width, height)   vk_surface_offscreen(ctx, width, height)
 vk_surface_resize(ctx, surface, width, height)           vk_surface_destroy(ctx, surface)        (returns before the caller destroys its window)
 vk_begin_frame(ctx, surface)             -> FrameTarget        passes go into ctx.graph
