@@ -1,5 +1,5 @@
 """What the drivers tests/wpNN_*.py share: building and running a test program, the proof gate, and numpy for the references, which
-are written in Python with floating point. `python3 tests/suite.py --references` puts it in ~/.cache/npkvulkan."""
+are written in Python with floating point. `python3 tests/suite.py --references` puts it in ~/.cache/npkvulkan, and with it Khronos' validation layer where that isn't installed."""
 
 from concurrent.futures import ThreadPoolExecutor
 import atexit
@@ -142,6 +142,22 @@ def get_references() -> None:
     subprocess.run([CACHE / "venv/bin/pip", "install", "--quiet", "--no-deps", "--only-binary=:all:", "--require-hashes",
                     "-r", ROOT / ".github/ci/requirements.txt"], check=True)
     print(f"numpy is in {CACHE}")
+    if not Path("/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json").exists():
+        get_layer()
+
+
+def get_layer() -> None:
+    """The validation layer of this system's packages, without installing it: Debian and Ubuntu let everybody download a package."""
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run(["apt-get", "download", "vulkan-validationlayers"], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["dpkg", "-x", *Path(folder).glob("*.deb"), folder], check=True)
+        layer = CACHE / "layer"
+        layer.mkdir(exist_ok=True)
+        [library] = Path(folder).rglob("libVkLayer_khronos_validation.so")
+        shutil.copy(library, layer)
+        [manifest] = Path(folder).rglob("VkLayer_khronos_validation.json")
+        (layer / manifest.name).write_text(manifest.read_text().replace(f'"{library.name}"', f'"{layer / library.name}"'))
+    print(f"the validation layer is in {layer}")
 
 
 if __name__ == "__main__":

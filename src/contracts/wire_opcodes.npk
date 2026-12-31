@@ -4,7 +4,7 @@ mod:wire_opcodes;
 // bytes it has, this one included, in the upper 32. Then come its fields, a word for each. Handles are what handles.npk packs; nothing is ever an address. scripts/wire_header.py makes the C side
 // (driver/npkvk_wire_abi.h) of this file.
 
-// --- The shared memory: the region of a call, that of long answers, and the rest for pictures and numbers
+// --- The shared memory, as this side counts it: from behind the ring of the bridge. First the region of a call, then that of long answers, and the rest for pictures and numbers
 
 pub fixed int64:SHM_BYTES = 33554432i64;
 pub fixed int64:CMD_AREA_BYTES = 1048576i64;
@@ -20,23 +20,24 @@ pub fixed int64:OP_ALLOC_MEMORY = 259i64;               // handle, size, type, t
 pub fixed int64:OP_BIND_BUFFER = 260i64;                // buffer, memory, offset
 pub fixed int64:OP_BIND_IMAGE = 261i64;                 // image, memory, offset
 pub fixed int64:OP_CREATE_SAMPLER = 262i64;             // handle, whether it is linear, how it goes on beyond the edges (0 repeats, 1 mirrored, 2 the edge, 3 nothing), whether levels are linear
-pub fixed int64:OP_CREATE_LAYOUT = 263i64;              // handle, bytes of push constants, their stages, whether it has the table of images, how many bindings are pushed; for each binding, type,
-                                                        // count and stages in one word (8, 8, 16 and 32 bits)
+pub fixed int64:OP_CREATE_LAYOUT = 263i64;              // handle, bytes of push constants, their stages, whether it has the table of images, how many bindings are pushed, a sampler that all
+                                                        // bindings of images with samplers have for good, or 0; for each binding its type, 0, its
+                                                        // number and its stages in one word (8, 8, 16 and 32 bits)
 pub fixed int64:OP_CREATE_GRAPHICS = 264i64;            // handle, layout, place and bytes of the vertex and of the fragment shader in the region for pictures, flags, blending, depth comparison, depth
                                                         // format, how many colours, their formats (four words), how many buffers of vertices and attributes, reply: nanoseconds; then for each
                                                         // buffer its stride and whether it is for instances, and for each attribute location, buffer, format and offset
 pub fixed int64:OP_CREATE_COMPUTE = 265i64;             // handle, layout, place and bytes of the shader, reply: nanoseconds
 pub fixed int64:OP_DESTROY = 266i64;                    // handle of anything
-pub fixed int64:OP_TABLE_IMAGE = 267i64;                // place in the table of images, image
-pub fixed int64:OP_TABLE_SAMPLER = 268i64;              // place, sampler
-pub fixed int64:OP_FRAME_BUFFER = 269i64;               // binding of the set for all of a frame, buffer, offset, bytes
+pub fixed int64:OP_TABLE_IMAGE = 267i64;                // place in the table of images, image, how many places from there on: none is ever empty, because a shader that reads an empty one
+                                                        // may do anything
+pub fixed int64:OP_TABLE_SAMPLER = 268i64;              // place, sampler, how many
+pub fixed int64:OP_FRAME_BUFFER = 269i64;               // binding of the set for all of a frame (0 the numbers of a frame, 1 to 3 tables), buffer, offset, bytes
 pub fixed int64:OP_CACHE_SEED = 270i64;                 // place and bytes of a pipeline cache in the region for pictures
 pub fixed int64:OP_CACHE_GET = 271i64;                  // place and room there, reply: bytes, or as many as there would be when the room is too small
 pub fixed int64:OP_UPLOAD_HOST = 272i64;                // image, x, y, width, height, place in the region for pictures, pixels from one row to the next, layout before, layout after
 pub fixed int64:OP_COUNTERS = 273i64;                   // reply: errors and warnings of the validation layer, pipelines made, descriptor sets made, nanoseconds of the last batch, pieces of memory,
                                                         // things that are alive
-pub fixed int64:OP_READ_MEMORY = 274i64;                // buffer, offset, bytes, place in the region for pictures
-pub fixed int64:OP_WRITE_MEMORY = 275i64;               // buffer, offset, bytes, place
+pub fixed int64:OP_READ_MEMORY = 274i64;                // buffer, offset, bytes, place in the region for pictures: from a buffer that is mapped, and that the GPU is done with
 
 // --- Frames
 
@@ -62,10 +63,11 @@ pub fixed int64:OP_COPY_IMAGE = 529i64;                 // from, x, y, to, x, y,
 pub fixed int64:OP_CLEAR_IMAGE = 530i64;                // image, four numbers in two words
 pub fixed int64:OP_STAGE = 531i64;                      // place in the region for pictures, bytes, buffer, offset: copied at once, before the GPU begins
 pub fixed int64:OP_TIMESTAMP = 532i64;                  // number of the time
-pub fixed int64:OP_READ_TIMES = 533i64;                 // how many, reply: these, of the last frame that is over
+pub fixed int64:OP_READ_TIMES = 533i64;                 // how many, reply: the last frame with times that is over, or 0, and these times in ticks
 
 // --- For tests, in a driver that is built for it
-pub fixed int64:OP_FAULT = 1264i64;                     // 1 crashes, 2 hangs, 3 spoils the ring, 4 answers nonsense, 5 has lost its device
+pub fixed int64:OP_FAULT = 1264i64;                     // what, two numbers: 1 crashes, 2 hangs for so many milliseconds, 3 spoils the ring, 4 puts the second number in the place of word `first` of
+                                                        // the next reply, 5 has lost its device, 6 gives back the first number
 
 // --- Words of commands
 
@@ -73,6 +75,7 @@ pub fixed int64:RENDER_LOAD = 0i64;                     // what to do with an im
 pub fixed int64:RENDER_CLEAR = 1i64;
 pub fixed int64:RENDER_ANYTHING = 2i64;
 pub fixed int64:RENDER_FORGET = 4i64;                   // together with one of these: what comes out of it is of no use to anybody
+pub fixed int64:RENDER_SECOND = 8i64;                   // and this: drawn as pixels of the second format of the image
 
 pub fixed int64:TYPE_UNIFORM = 1i64;                    // of descriptors
 pub fixed int64:TYPE_STORAGE = 2i64;
@@ -108,12 +111,20 @@ pub fixed int64:R_SURFACE_LOST = 4i64;
 pub fixed int64:R_DEVICE_LOST = 5i64;
 pub fixed int64:R_OUT_OF_MEMORY = 6i64;
 pub fixed int64:R_OTHER = 7i64;
+pub fixed int64:R_UNSUPPORTED = 8i64;                   // no device that is good enough
 
-// --- What the driver says of itself (vkdrv_handshake_caps), in words
+// --- What the driver says of itself (vkdrv_handshake_caps), in words: the magic, versions of the interface and of the driver, vendor, device, number of the driver, 16 bytes of its pipeline cache, how
+// long its name is, 64 bytes of that; bytes of push constants, granularity, atom, side of an image, invocations of a workgroup, alignment of uniform and of storage buffers, room of the table of images,
+// memory of the device, types of memory, 32 words of what these are, bits of a timestamp, nanoseconds of 1,024 ticks, and what it can do, a word for each
 
 pub fixed int64:CAPS_WORDS = 96i64;
 pub fixed int64:CAPS_MAGIC = 5714246137298153039i64;    // so that nothing else is mistaken for it
-pub fixed int64:CAPS_FLAG_COUNT = 18i64;
+pub fixed int64:CAPS_NAME = 9i64;
+pub fixed int64:CAPS_NUMBERS = 17i64;
+pub fixed int64:CAPS_TYPES = 27i64;
+pub fixed int64:CAPS_TICKS = 59i64;
+pub fixed int64:CAPS_FLAGS = 61i64;
+pub fixed int64:CAPS_FLAG_COUNT = 16i64;
 
 // --- The most of something in one command
 pub fixed int64:MOST_PUSH_BYTES = 256i64;

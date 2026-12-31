@@ -7,7 +7,7 @@
 /* bytes it has, this one included, in the upper 32. Then come its fields, a word for each. Handles are what handles.npk packs; nothing is ever an address. scripts/wire_header.py makes the C side */
 /* (driver/npkvk_wire_abi.h) of this file. */
 
-/* The shared memory: the region of a call, that of long answers, and the rest for pictures and numbers */
+/* The shared memory, as this side counts it: from behind the ring of the bridge. First the region of a call, then that of long answers, and the rest for pictures and numbers */
 
 #define NPKVK_SHM_BYTES            33554432
 #define NPKVK_CMD_AREA_BYTES       1048576
@@ -23,23 +23,24 @@
 #define NPKVK_OP_BIND_BUFFER       0x0104  /* buffer, memory, offset */
 #define NPKVK_OP_BIND_IMAGE        0x0105  /* image, memory, offset */
 #define NPKVK_OP_CREATE_SAMPLER    0x0106  /* handle, whether it is linear, how it goes on beyond the edges (0 repeats, 1 mirrored, 2 the edge, 3 nothing), whether levels are linear */
-#define NPKVK_OP_CREATE_LAYOUT     0x0107  /* handle, bytes of push constants, their stages, whether it has the table of images, how many bindings are pushed; for each binding, type, */
-/* count and stages in one word (8, 8, 16 and 32 bits) */
+#define NPKVK_OP_CREATE_LAYOUT     0x0107  /* handle, bytes of push constants, their stages, whether it has the table of images, how many bindings are pushed, a sampler that all */
+/* bindings of images with samplers have for good, or 0; for each binding its type, 0, its */
+/* number and its stages in one word (8, 8, 16 and 32 bits) */
 #define NPKVK_OP_CREATE_GRAPHICS   0x0108  /* handle, layout, place and bytes of the vertex and of the fragment shader in the region for pictures, flags, blending, depth comparison, depth */
 /* format, how many colours, their formats (four words), how many buffers of vertices and attributes, reply: nanoseconds; then for each */
 /* buffer its stride and whether it is for instances, and for each attribute location, buffer, format and offset */
 #define NPKVK_OP_CREATE_COMPUTE    0x0109  /* handle, layout, place and bytes of the shader, reply: nanoseconds */
 #define NPKVK_OP_DESTROY           0x010a  /* handle of anything */
-#define NPKVK_OP_TABLE_IMAGE       0x010b  /* place in the table of images, image */
-#define NPKVK_OP_TABLE_SAMPLER     0x010c  /* place, sampler */
-#define NPKVK_OP_FRAME_BUFFER      0x010d  /* binding of the set for all of a frame, buffer, offset, bytes */
+#define NPKVK_OP_TABLE_IMAGE       0x010b  /* place in the table of images, image, how many places from there on: none is ever empty, because a shader that reads an empty one */
+/* may do anything */
+#define NPKVK_OP_TABLE_SAMPLER     0x010c  /* place, sampler, how many */
+#define NPKVK_OP_FRAME_BUFFER      0x010d  /* binding of the set for all of a frame (0 the numbers of a frame, 1 to 3 tables), buffer, offset, bytes */
 #define NPKVK_OP_CACHE_SEED        0x010e  /* place and bytes of a pipeline cache in the region for pictures */
 #define NPKVK_OP_CACHE_GET         0x010f  /* place and room there, reply: bytes, or as many as there would be when the room is too small */
 #define NPKVK_OP_UPLOAD_HOST       0x0110  /* image, x, y, width, height, place in the region for pictures, pixels from one row to the next, layout before, layout after */
 #define NPKVK_OP_COUNTERS          0x0111  /* reply: errors and warnings of the validation layer, pipelines made, descriptor sets made, nanoseconds of the last batch, pieces of memory, */
 /* things that are alive */
-#define NPKVK_OP_READ_MEMORY       0x0112  /* buffer, offset, bytes, place in the region for pictures */
-#define NPKVK_OP_WRITE_MEMORY      0x0113  /* buffer, offset, bytes, place */
+#define NPKVK_OP_READ_MEMORY       0x0112  /* buffer, offset, bytes, place in the region for pictures: from a buffer that is mapped, and that the GPU is done with */
 
 /* Frames */
 
@@ -65,10 +66,11 @@
 #define NPKVK_OP_CLEAR_IMAGE       0x0212  /* image, four numbers in two words */
 #define NPKVK_OP_STAGE             0x0213  /* place in the region for pictures, bytes, buffer, offset: copied at once, before the GPU begins */
 #define NPKVK_OP_TIMESTAMP         0x0214  /* number of the time */
-#define NPKVK_OP_READ_TIMES        0x0215  /* how many, reply: these, of the last frame that is over */
+#define NPKVK_OP_READ_TIMES        0x0215  /* how many, reply: the last frame with times that is over, or 0, and these times in ticks */
 
 /* For tests, in a driver that is built for it */
-#define NPKVK_OP_FAULT             0x04f0  /* 1 crashes, 2 hangs, 3 spoils the ring, 4 answers nonsense, 5 has lost its device */
+#define NPKVK_OP_FAULT             0x04f0  /* what, two numbers: 1 crashes, 2 hangs for so many milliseconds, 3 spoils the ring, 4 puts the second number in the place of word `first` of */
+/* the next reply, 5 has lost its device, 6 gives back the first number */
 
 /* Words of commands */
 
@@ -76,6 +78,7 @@
 #define NPKVK_RENDER_CLEAR         1
 #define NPKVK_RENDER_ANYTHING      2
 #define NPKVK_RENDER_FORGET        4  /* together with one of these: what comes out of it is of no use to anybody */
+#define NPKVK_RENDER_SECOND        8  /* and this: drawn as pixels of the second format of the image */
 
 #define NPKVK_TYPE_UNIFORM         1  /* of descriptors */
 #define NPKVK_TYPE_STORAGE         2
@@ -111,12 +114,20 @@
 #define NPKVK_R_DEVICE_LOST        5
 #define NPKVK_R_OUT_OF_MEMORY      6
 #define NPKVK_R_OTHER              7
+#define NPKVK_R_UNSUPPORTED        8  /* no device that is good enough */
 
-/* What the driver says of itself (vkdrv_handshake_caps), in words */
+/* What the driver says of itself (vkdrv_handshake_caps), in words: the magic, versions of the interface and of the driver, vendor, device, number of the driver, 16 bytes of its pipeline cache, how */
+/* long its name is, 64 bytes of that; bytes of push constants, granularity, atom, side of an image, invocations of a workgroup, alignment of uniform and of storage buffers, room of the table of images, */
+/* memory of the device, types of memory, 32 words of what these are, bits of a timestamp, nanoseconds of 1,024 ticks, and what it can do, a word for each */
 
 #define NPKVK_CAPS_WORDS           96
 #define NPKVK_CAPS_MAGIC           5714246137298153039LL  /* so that nothing else is mistaken for it */
-#define NPKVK_CAPS_FLAG_COUNT      18
+#define NPKVK_CAPS_NAME            9
+#define NPKVK_CAPS_NUMBERS         17
+#define NPKVK_CAPS_TYPES           27
+#define NPKVK_CAPS_TICKS           59
+#define NPKVK_CAPS_FLAGS           61
+#define NPKVK_CAPS_FLAG_COUNT      16
 
 /* The most of something in one command */
 #define NPKVK_MOST_PUSH_BYTES      256

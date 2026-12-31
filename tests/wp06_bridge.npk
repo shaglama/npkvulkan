@@ -1,0 +1,311 @@
+mod:wp06_bridge;
+
+use "../../nitpick/lib/nbridge.npk".*;
+use "../src/bridge/driver_supervisor.npk".*;
+use "../src/bridge/shm_arena.npk".*;
+use "../src/bridge/telemetry_fault.npk".*;
+use "../src/contracts/types_limits.npk".*;
+use "../src/contracts/wire_opcodes.npk".*;
+use "../src/encode/cmd_stream.npk".*;
+use "./batch.npk".{CASE_HEAD, Case, case_at, answer, FileBytes, load_file, write_full, STDOUT};
+use "./veil.npk".*;
+use "./words.npk".*;
+
+error:Wrong;
+
+func:print = NIL(fixed uint8[]:b) never fails { discard(raw write_full(STDOUT, b)); pass NIL; };
+func:say = NIL(string:s) never fails { drop print(string_bytes(s)); drop print(string_bytes("\n")); pass NIL; };
+func:say_number = NIL(string:s, int64:n) never fails { drop say(`&{s} &{n}`); pass NIL; };
+
+func:name_of = string(Error:e) never fails {
+    pick (e) {
+        (EDriverSpawn) { pass "EDriverSpawn"; }, (EDriverFault) { pass "EDriverFault"; }, (EDriverDeadline) { pass "EDriverDeadline"; }, (EDriverProtocol) { pass "EDriverProtocol"; },
+        (EDriverError) { pass "EDriverError"; }, (EBridgePoisoned) { pass "EBridgePoisoned"; }, (EVkUnsupported) { pass "EVkUnsupported"; }, (EVkDeviceLost) { pass "EVkDeviceLost"; },
+        (EVkOutOfMemory) { pass "EVkOutOfMemory"; }, (EVkFailed) { pass "EVkFailed"; }, (EVkContextLost) { pass "EVkContextLost"; }, (*) { pass "another"; }
+    }
+};
+func:tell = NIL(string:what, Result<CallEnd>:r) never fails {
+    if (r.is_error) { string:n = raw name_of(r.err); drop say(`&{what}: &{n}`); }
+    else { drop say(`&{what}: &{r.value.value} &{r.value.code} &{r.value.command}`); }
+    pass NIL;
+};
+
+// --- With a driver: main live PROGRAM SCENARIO NAME=value ...
+
+// One command, by itself in a call.
+async func:one = CallEnd(DriverSupervisor->:s, int64:op, int64:a, int64:b, int64:c, int64:fields, int64:timeline, int64:within) {
+    CmdEncoder:e = raw cmd_encoder();
+    discard(raw begin_cmd(@e, op, fields));
+    if (fields > 0i64) { drop put(@e, a); }
+    if (fields > 1i64) { drop put(@e, b); }
+    if (fields > 2i64) { drop put(@e, c); }
+    pass (relay (await vk_call(s, @e, timeline, within)));
+};
+
+async func:scenario = NIL(DriverSupervisor->:s, int64:which) {
+    int64:slow = 10000i64;
+    Result<CallEnd>:r = await one(s, OP_TIMESTAMP, 0i64, 0i64, 0i64, 1i64, 1i64, slow);
+    drop tell("a frame", move(r));
+    r = await vk_wait(s, 1i64);
+    drop tell("its end", move(r));
+    pick (which) {
+        (0i64) {
+            // Answers go to the reply part, and what is staged comes out of a mapped buffer again
+            CmdEncoder:e = raw cmd_encoder();
+            int64:at = raw reply_slice(@s.slab, 7i64);
+            discard(raw begin_cmd(@e, OP_COUNTERS, 1i64));
+            drop put(@e, at);
+            r = await vk_call(s, @e, 0i64, slow);
+            drop tell("counters", move(r));
+            int64[7]:w = [];
+            discard(raw get_words(@s.bridge, at, w[0i64...7i64]));
+            drop say(`&{w[0i64]} errors, &{w[1i64]} warnings, &{w[3i64]} sets`);
+            drop say_number("health", is (raw check_driver_health(s)) : 1i64 : 0i64);
+            buffer:data = buffer_new(1000i64);
+            int64:i = 0i64;
+            while (i < 1000i64) decreases (1000i64 - i) { data[i] = (i * 7i64) =>! uint8; i = i + 1i64; }
+            int64:here = raw alloc_ring_batch_slice(@s.slab, 1000i64, 64i64);
+            discard(raw put_shared(@s.bridge, here + 3i64, data[0i64...997i64]));
+            buffer:back = buffer_new(997i64);
+            discard(raw get_shared(@s.bridge, here + 3i64, back[0i64...997i64]));
+            i = 0i64;
+            while (i < 997i64) decreases (997i64 - i) { if (back[i] != data[i]) { fail Wrong; } i = i + 1i64; }
+            if ((raw put_shared(@s.bridge, SHM_BYTES - 996i64, data[0i64...997i64])) || (raw put_shared(@s.bridge, -1i64, data[0i64...1i64]))) { fail Wrong; }
+            drop say_number("sealed", raw sealed_files());
+            drop say_number("round trips", s.calls);
+        },
+        (1i64) { r = await one(s, OP_FAULT, 1i64, 0i64, 0i64, 3i64, 0i64, slow); drop tell("a crash", move(r)); },
+        (2i64) { r = await one(s, OP_FAULT, 2i64, 10000i64, 0i64, 3i64, 0i64, 50i64); drop tell("a hang", move(r)); },
+        (3i64) {
+            r = await one(s, OP_FAULT, 3i64, 1000i64, 0i64, 3i64, 0i64, slow);
+            drop tell("a spoiled ring", move(r));
+            r = await one(s, OP_DESTROY, 1i64, 0i64, 0i64, 1i64, 0i64, slow);
+            drop tell("the next call", move(r));
+        },
+        (4i64) { r = await one(s, OP_FAULT, 5i64, 0i64, 0i64, 3i64, 0i64, slow); drop tell("a lost device", move(r)); },
+        (5i64) { r = await one(s, OP_FAULT, 6i64, 77i64, 0i64, 3i64, 0i64, slow); drop tell("a value beyond the last", move(r)); },
+        (6i64) { r = await one(s, OP_FAULT, 6i64, -513i64, 0i64, 3i64, 0i64, slow); drop tell("a command that there is", move(r)); r = await one(s, OP_FAULT, 6i64, -1i64, 0i64, 3i64, 0i64, slow); drop tell("no code", move(r)); },
+        (7i64) { r = await one(s, OP_DESTROY, 1i64, 0i64, 0i64, 1i64, 0i64, slow); drop tell("a bad handle", move(r)); },
+        (8i64) { r = await one(s, OP_FAULT, 6i64, -2561i64, 0i64, 3i64, 0i64, slow); drop tell("a command that there isn't", move(r)); },
+        (9i64) { Result<DriverFiles>:f = await recv_driver_fds(@s.bridge, 1i64, raw duration_ns(20000000i64)); if (f.is_error) { string:n = raw name_of(f.err); drop say(`no file: &{n}`); }
+                 f = await recv_driver_fds(@s.bridge, 5i64, raw duration_ns(20000000i64)); if (f.is_error) { string:n = raw name_of(f.err); drop say(`five files: &{n}`); } },
+        (*) { }
+    }
+    if (raw is_lost(s)) {
+        r = await one(s, OP_TIMESTAMP, 0i64, 0i64, 0i64, 1i64, 2i64, slow);
+        drop tell("then", move(r));
+        r = await vk_wait(s, 1i64);
+        drop tell("and", move(r));
+        drop say_number("health", is (raw check_driver_health(s)) : 1i64 : 0i64);
+        buffer:t = buffer_new(MOST_REPORT_BYTES);
+        int64:n = raw fault_text(@s.fault, t[0i64...t.len]);
+        drop print(t[0i64...n]);
+    }
+    pass NIL;
+};
+
+// What this program has open, and how many pieces its memory is of: neither may grow with a driver that is gone.
+func:open_files = int64() never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) { Result<int64>:r = sys(raw SYS_FCNTL(), i, 1i64, 0i64); if (!r.is_error) { n = n + 1i64; } i = i + 1i64; }
+    pass n;
+};
+// How many files of this program are memory that nobody can make smaller, larger, or seal otherwise.
+func:sealed_files = int64() never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) {
+        Result<int64>:r = sys(raw SYS_FCNTL(), i, 1034i64, 0i64);         // F_GET_SEALS
+        int64:seals = r ?| 0i64;
+        if ((seals & 7i64) == 7i64) { n = n + 1i64; }
+        i = i + 1i64;
+    }
+    pass n;
+};
+func:shared_maps = int64() never fails {
+    buffer:b = buffer_new(262144i64);
+    Result<string>:r = read_file("/proc/self/maps");
+    if (r.is_error) { pass -1i64; }
+    string:t = move(r) ?| "";
+    fixed uint8[]:all = string_bytes(t);
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i + 6i64 < all.len) decreases (all.len - i) {
+        if ((all[i] == 109u8) && (all[i + 1i64] == 101u8) && (all[i + 2i64] == 109u8) && (all[i + 3i64] == 102u8) && (all[i + 4i64] == 100u8) && (all[i + 5i64] == 58u8)) { n = n + 1i64; }       // memfd:
+        i = i + 1i64;
+    }
+    pass n;
+};
+
+async func:live = NIL(string:program, int64:which, DriverEnv->:env, int64:version) {
+    Path:p = path_parse(program) ?! Wrong;
+    VkDeadlines:d = DEFAULT_DEADLINES;
+    Result<DriverSupervisor>:r = await spawn_vk_driver(p, d, version, env);
+    if (r.is_error) { string:n = raw name_of(r.err); drop say(`no driver: &{n}`); pass NIL; }
+    DriverSupervisor:s = move(r) ?! Wrong;
+    drop print(s.caps.name[0i64...s.caps.name_len]);
+    int64:minor = (s.caps.api_version >> 12i64) & 1023i64;
+    drop say(`, Vulkan 1.&{minor}, room for &{s.caps.max_bindless_images} images`);
+    int64:number_of_it = raw driver_pid(@s);
+    if (number_of_it <= 0i64) { fail Wrong; }
+    Result<NIL>:done = await scenario(@s, which);
+    if (done.is_error) { string:n = raw name_of(done.err); drop say(`it failed: &{n}`); }
+    Result<NIL>:over = await reap_vk_driver(@s, raw duration_ns(5000000000i64));
+    if (over.is_error) { fail Wrong; }
+    drop say_number("a process afterwards", raw driver_pid(@s));
+    pass NIL;
+};
+
+// --- Without one: many cases
+
+func:put_caps = NIL(Out->:o, DeviceCaps->:c) never fails {
+    int64[21]:n = [c.api_version, c.vendor, c.device, c.driver_id, c.driver_version, c.name_len, c.max_push_const_bytes, c.buf_img_granularity, c.non_coherent_atom, c.max_image_side,
+                   c.max_workgroup_invocations, c.min_uniform_align, c.min_storage_align, c.max_bindless_images, c.device_bytes, c.memory_types, c.timestamp_bits, c.timestamp_ns_1024,
+                   is (c.is_cpu_device) : 1i64 : 0i64, is (c.dual_src_blend) : 1i64 : 0i64, is (c.validation) : 1i64 : 0i64];
+    int64:i = 0i64;
+    while (i < 21i64) decreases (21i64 - i) { drop put64(o, n[i]); i = i + 1i64; }
+    drop put_text(o, c.cache_uuid[0i64...16i64]);
+    drop put_text(o, c.name[0i64...c.name_len]);
+    pass NIL;
+};
+
+func:kind = VkFault(int64:n) pure never fails { pick (n) { (1i64) { pass VkFault.Crashed; }, (2i64) { pass VkFault.Hung; }, (*) { pass VkFault.DeviceLost; } } };
+
+func:cases = NIL(string:name) never fails {
+    FileBytes:f = raw load_file(name);
+    int64:at = 0i64;
+    while (at < f.bytes.len) unbounded {
+        Case:c = raw case_at(f.bytes[0i64...f.bytes.len], at);
+        fixed uint8[]:b = f.bytes[c.from...c.to];
+        Out:o = raw out_make();
+        pick (c.n[0i64]) {
+            (1i64) {
+                int64[96]:w = [];
+                int64:i = 0i64;
+                while ((i < 96i64) && (8i64 * i + 8i64 <= b.len)) decreases (96i64 - i) { w[i] = raw get64(b, 8i64 * i); i = i + 1i64; }
+                CapsRead:r = raw read_caps(w[0i64...i], c.n[1i64]);
+                drop put_caps(@o, @r.caps);
+                drop answer(is (r.good) : 1i64 : 0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+            },
+            (2i64) { CallEnd:e = raw read_end(c.n[1i64]); drop answer(e.value, e.code, e.command, 0i64, b[0i64...0i64]); },
+            (3i64) {
+                VkFaultReport:r = raw read_fault(raw kind(c.n[1i64]), b);
+                buffer:t = buffer_new(MOST_REPORT_BYTES);
+                int64:n = raw fault_text(@r, t[0i64...t.len]);
+                drop answer(r.command, r.op, r.address_count, r.vendor_count, t[0i64...n]);
+            },
+            (*) {
+                // Places in the shared memory, until there are no more
+                SharedGpuSlab:s = raw empty_slab();
+                int64:i = 0i64;
+                while (8i64 * i + 16i64 <= b.len) decreases (b.len - (8i64 * i)) {
+                    int64:kind_of = raw get64(b, 8i64 * i);
+                    int64:size = raw get64(b, (8i64 * i) + 8i64);
+                    drop put64(@o, is (kind_of == 0i64) : (raw reply_slice(@s, size)) : (raw alloc_ring_batch_slice(@s, size, kind_of)));
+                    i = i + 2i64;
+                }
+                drop answer(s.replies, s.staged, raw staging_left(@s), 0i64, o.bytes[0i64...o.n]);
+            }
+        }
+        at = c.to;
+    }
+    pass NIL;
+};
+
+// --- What NIKOS proves: whatever a driver writes into the shared memory, reading it is safe
+
+pub func:proof_answers = int32() never fails {
+    int64[96]:w = [];
+    int64:i = 0i64;
+    while (i < 96i64) decreases (96i64 - i) { w[i] = raw veil_any(i); i = i + 1i64; }
+    CapsRead:r = raw read_caps(w[0i64...96i64], raw veil_any(1000i64));
+    CallEnd:e = raw read_end(raw veil_any(1001i64));
+    int64:sum = e.code + r.caps.name_len;
+    if (sum > 1000000i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_fault = int32() never fails {
+    buffer:b = buffer_new(300i64);
+    drop veil_bytes(b[0i64...300i64]);
+    VkFaultReport:r = raw read_fault(VkFault.DeviceLost, b[0i64...300i64]);
+    if (r.text.len > 1000000i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_text = int32() never fails {
+    VkFaultReport:r = raw no_fault();
+    r.command = raw veil_any(1i64);
+    r.op = raw veil_any(2i64);
+    r.address_count = raw veil_any(3i64);
+    r.vendor_count = raw veil_any(4i64);
+    r.text = buffer_new(50i64);
+    buffer:t = buffer_new(200i64);
+    if ((raw fault_text(@r, t[0i64...200i64])) > 1000000i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_places = int32() never fails {
+    SharedGpuSlab:s = SharedGpuSlab{ replies: raw veil_any(1i64), staged: raw veil_any(2i64) };
+    int64:a = raw reply_slice(@s, raw veil_any(3i64));
+    int64:b = raw alloc_ring_batch_slice(@s, raw veil_any(4i64), raw veil_any(5i64));
+    if ((a > SHM_BYTES) || (b > SHM_BYTES)) { pass 1i32; }
+    pass 0i32;
+};
+
+func:text_of = string(cstring:c) never fails { pass string_from_bytes(c.ptr, c.len); };
+
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { exit ((raw proof_answers()) + (raw proof_fault()) + (raw proof_text()) + (raw proof_places())); }
+    if (argv.len == 2i64) { drop cases(raw text_of(argv[1i64])); exit 0i32; }
+    if (argv.len < 4i64) { exit 7i32; }
+    // PROGRAM VERSION SCENARIOS NAME value NAME value ...
+    DriverEnv:env = raw driver_env();
+    int64:i = 4i64;
+    while (i + 1i64 < argv.len) decreases (argv.len - i) {
+        drop env_add(@env, #wild_slice<uint8>((argv[i].ptr) =>! wild uint8->, argv[i].len), #wild_slice<uint8>((argv[i + 1i64].ptr) =>! wild uint8->, argv[i + 1i64].len));
+        i = i + 2i64;
+    }
+    if (argv.len == 4i64) { drop env_of_this_program(@env); }
+    int64:version = is (argv[2i64].ptr[0i64] == 51u8) : VULKAN_1_3 : VULKAN_1_4;
+    int64:files = raw open_files();
+    int64:maps = raw shared_maps();
+    fixed uint8[]:which = #wild_slice<uint8>((argv[3i64].ptr) =>! wild uint8->, argv[3i64].len);
+    i = 0i64;
+    while (i < which.len) decreases (which.len - i) {
+        Result<NIL>:r = await live(raw text_of(argv[1i64]), (which[i] => int64) - 48i64, @env, version);
+        if (r.is_error) { drop say("something else went wrong"); }
+        if (i == 0i64) { files = raw open_files(); maps = raw shared_maps(); }         // the runtime opens two files for itself when something waits for the first time
+        i = i + 1i64;
+    }
+    drop say(`open files: &{raw open_files() - files} more, shared memory: &{raw shared_maps() - maps} more`);
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (Wrong)             { exit 116i32; },
+        (BadPath)           { exit 117i32; },
+        (EDriverSpawn)      { exit 118i32; },
+        (EDriverFault)      { exit 119i32; },
+        (EDriverDeadline)   { exit 120i32; },
+        (EDriverProtocol)   { exit 121i32; },
+        (EDriverError)      { exit 122i32; },
+        (EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, DeadlineExceeded) { exit 123i32; },
+        (EVkContextLost, EVkDeviceLost, EVkUnsupported, EVkOutOfMemory, EVkFailed) { exit 124i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

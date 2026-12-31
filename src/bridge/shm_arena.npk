@@ -1,0 +1,117 @@
+mod:shm_arena;
+
+// The memory that is shared with the driver: 32 MiB behind the ring of the bridge. The front is for calls, the next part for long answers, the rest for pictures, numbers and shaders on their way. The
+// driver has taken all of that when a call returns, so that each call begins with an empty staging part. The driver can write everywhere in it at any time: what is read from here is copied once, and
+// looked at only then.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../contracts/wire_opcodes.npk".{SHM_BYTES, CMD_AREA_BYTES, RESP_AREA_BYTES, STAGING_AT};
+
+pub fixed int64:RING_SLOTS = 4i64;
+pub fixed int64:REGION_AT = 384i64;                     // the header of the bridge and four descriptors of 32 bytes
+pub fixed int64:SHARED_BYTES = 33554816i64;             // both together
+
+// Places in the two parts that the next call may use.
+#[derive(Copy)]
+pub struct:SharedGpuSlab = { int64:replies; int64:staged; };
+
+pub func:empty_slab = SharedGpuSlab() pure never fails { pass SharedGpuSlab{ replies: CMD_AREA_BYTES, staged: STAGING_AT }; };
+
+// Room for an answer of so many words. -1 when there is none.
+pub func:reply_slice = int64(SharedGpuSlab->:s, int64:words) never fails {
+    if ((words < 0i64) || (words > RESP_AREA_BYTES / 8i64) || (s.replies < CMD_AREA_BYTES) || (s.replies > STAGING_AT - (8i64 * words))) { pass -1i64; }
+    int64:at = s.replies;
+    s.replies = at + (8i64 * words);
+    pass at;
+};
+
+// Room for bytes that go to the driver with the next call, at a multiple of `align`, a power of two up to 256. -1 when they don't fit: larger things go in parts.
+pub func:alloc_ring_batch_slice = int64(SharedGpuSlab->:s, int64:bytes, int64:align) never fails {
+    if ((bytes < 0i64) || (bytes > SHM_BYTES - STAGING_AT) || (align < 1i64) || (align > 256i64) || (s.staged < STAGING_AT) || (s.staged > SHM_BYTES)) { pass -1i64; }
+    int64:at = (s.staged + align - 1i64) & ~(align - 1i64);
+    if (at > SHM_BYTES - bytes) { pass -1i64; }
+    s.staged = at + bytes;
+    pass at;
+};
+pub func:staging_left = int64(SharedGpuSlab->:s) never fails { pass (SHM_BYTES - s.staged); };
+
+// Whether the region is there as a whole. The bridge has sealed it: nobody can make it smaller, which would end this program at the next look beyond its end.
+pub func:verify_shm_extent = bool(Bridge->:b) never fails { pass ((!b.closed) && (b.shm.size == SHARED_BYTES) && (b.ring_cap == RING_SLOTS)); };
+
+// --- Copies, eight bytes at a time
+
+func:is_inside = bool(int64:at, int64:bytes) pure never fails { pass ((at >= 0i64) && (bytes >= 0i64) && (bytes <= SHM_BYTES) && (at <= SHM_BYTES - bytes)); };
+
+// Writes to a place in the region. False when that isn't inside of it, or the bridge is closed.
+pub func:put_shared = bool(Bridge->:b, int64:at, fixed uint8[]:bytes) never fails {
+    if ((!(raw verify_shm_extent(b))) || (!(raw is_inside(at, bytes.len)))) { pass false; }
+    wild uint8->:to = (#ptr_add<int8>(b.shm.base, REGION_AT + at)) =>! wild uint8->;
+    int64:words = bytes.len >> 3i64;
+    int64:i = 0i64;
+    while (i < words) decreases (words - i) { <-(#ptr_add<uint64>(to =>! wild uint64->, i)) = ((bytes[(8i64 * i)...((8i64 * i) + 8i64)].ptr) =>! uint64->)[0i64]; i = i + 1i64; }
+    i = words << 3i64;
+    while (i < bytes.len) decreases (bytes.len - i) { <-(#ptr_add<uint8>(to, i)) = bytes[i]; i = i + 1i64; }
+    pass true;
+};
+pub func:get_shared = bool(Bridge->:b, int64:at, uint8[]:out) never fails {
+    if ((!(raw verify_shm_extent(b))) || (!(raw is_inside(at, out.len)))) { pass false; }
+    wild uint8->:from = (#ptr_add<int8>(b.shm.base, REGION_AT + at)) =>! wild uint8->;
+    int64:words = out.len >> 3i64;
+    int64:i = 0i64;
+    while (i < words) decreases (words - i) { <-((out[(8i64 * i)...((8i64 * i) + 8i64)].ptr) =>! uint64->) = <-(#ptr_add<uint64>(from =>! wild uint64->, i)); i = i + 1i64; }
+    i = words << 3i64;
+    while (i < out.len) decreases (out.len - i) { out[i] = <-(#ptr_add<uint8>(from, i)); i = i + 1i64; }
+    pass true;
+};
+pub func:get_words = bool(Bridge->:b, int64:at, int64[]:out) never fails {
+    if ((!(raw verify_shm_extent(b))) || (out.len > SHM_BYTES) || (!(raw is_inside(at, 8i64 * out.len)))) { pass false; }
+    int64:i = 0i64;
+    while (i < out.len) decreases (out.len - i) { out[i] = <-((#ptr_add<int8>(b.shm.base, REGION_AT + at + (8i64 * i))) =>! wild int64->); i = i + 1i64; }
+    pass true;
+};
+
+// --- Files from the driver
+
+pub fixed int64:MOST_FILES = 4i64;
+fixed int64:F_SETFD = 2i64;
+fixed int64:FD_CLOEXEC = 1i64;
+
+#[derive(Copy)]
+pub struct:DriverFiles = { int64:count; int64[4]:file; };
+
+pub func:close_files = NIL(DriverFiles->:f) never fails {
+    while ((f.count > 0i64) && (f.count <= MOST_FILES)) decreases f.count {
+        f.count = f.count - 1i64;
+        Result<NIL>:c = close((f.file[f.count] =>! int32) =>! fd);
+        if (c.is_error) { }
+    }
+    pass NIL;
+};
+
+// So many descriptors, each in a packet of its own behind the answer to the last call that said how many there will be. They are not for programs that this one starts. If one is missing all that
+// came are closed.
+pub async func:recv_driver_fds = DriverFiles(Bridge->:b, int64:count, Duration:within) {
+    if ((count < 0i64) || (count > MOST_FILES)) { fail EDriverProtocol; }
+    if (b.closed) { fail EBridgePoisoned; }
+    int64:give_up = (mono_now()) + within.ns;
+    DriverFiles:f = DriverFiles{ count: 0i64, file: [] };
+    int64:sock = (b.ctrl.value) => int64;
+    // Until all are there or the time is over; a try that finds nothing waits for more
+    while (f.count < count) unbounded {
+        int64:left = give_up - (mono_now());
+        if (left <= 0i64) { drop close_files(@f); fail EDriverDeadline; }
+        Result<NIL>:w = await io_ready(sock =>! int32, 1i32, raw duration_ns(left));
+        if (w.is_error) { drop close_files(@f); fail EDriverDeadline; }
+        wild int8->:one = alloc(8i64);
+        Result<RecvFd>:r = recv_fd(sock, one, 1i64);
+        dalloc(one);
+        if (r.is_error) { drop close_files(@f); fail EDriverProtocol; }
+        int64:came = r.value.rfd;
+        int64:size = r.value.n;
+        if (came < 0i64) { drop close_files(@f); fail EDriverProtocol; }
+        f.file[f.count] = came;
+        f.count = f.count + 1i64;
+        Result<int64>:s = sys(raw SYS_FCNTL(), came, F_SETFD, FD_CLOEXEC);
+        if ((s.is_error) || (size != 1i64)) { drop close_files(@f); fail EDriverProtocol; }
+    }
+    pass f;
+};

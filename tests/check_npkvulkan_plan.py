@@ -49,7 +49,7 @@ for port, cells in rows("PORT-VK-", 12).items():
     if not all(p.exists() for p in files):
         continue                    # its work package is still to come
     code = "".join(p.read_text() for p in files)
-    gone = [name for name in re.findall(r"`([A-Za-z_]\w*)`", re.sub(r"\([^)]*\)", "", cells[2])) if not re.search(rf"^(pub )?(func|struct|enum|trait|error|fixed \w+):{name}\b", code, re.M)]
+    gone = [name for name in re.findall(r"`([A-Za-z_]\w*)`", re.sub(r"\([^)]*\)", "", cells[2])) if not re.search(rf"^(pub )?((async )?func|struct|enum|trait|error|fixed \w+):{name}\b", code, re.M)]
     assert not gone, f"{port} doesn't have {gone}"
 
 # --- The file tree

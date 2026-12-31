@@ -1,0 +1,12 @@
+mod:driver_interface;
+
+// The four calls that the driver answers. In a module of its own, because the compiler makes functions of this block, and it can't do that where it also derives something for a struct.
+use "../../../nitpick/lib/nbridge.npk".*;
+
+// Both sides hash this. driver/npkvk_drv.c has the same lines, and a driver of another version is not even started.
+extern:"npkvk_drv" = {
+    func:vkdrv_handshake_caps = int64(Bridge->:b, int64:most_version, uint8[]:environment, int64:reply, Duration:within);
+    func:vkdrv_submit_batch = int64(Bridge->:b, uint8[]:commands, int64:timeline, Duration:within);
+    func:vkdrv_poll_timeline = int64(Bridge->:b, int64:least, Duration:within);
+    func:vkdrv_present_frame = int64(Bridge->:b, int64:swapchain, int64:index, uint8[]:commands, int64:timeline, Duration:within);
+};

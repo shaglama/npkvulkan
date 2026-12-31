@@ -53,5 +53,7 @@ step "the blueprint and the code agree" python3 -B tests/check_npkvulkan_plan.py
 step "WP-08 places in GPU memory (AT-VK-08 to 10)" python3 -B tests/wp08_memory.py
 step "WP-11, WP-12, WP-14 SPIR-V, next to spirv-val (AT-VK-11 to 13)" python3 -B tests/wp12_spirv.py
 step "WP-01, WP-02, WP-15, WP-18 handles, barriers and commands (AT-VK-02, 06, 14, 16)" python3 -B tests/wp15_frames.py
+step "WP-04, WP-05 the driver on lavapipe, under the validation layer (AT-VK-02, 04 to 06)" python3 -B tests/wp05_driver.py
+step "WP-06, WP-07, WP-28 the driver from Nitpick's side, and its failures (AT-VK-02, 05, 07, 24)" python3 -B tests/wp06_bridge.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

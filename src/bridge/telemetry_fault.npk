@@ -1,0 +1,218 @@
+mod:telemetry_fault;
+
+// What is known of a driver that has failed: how, and what it said before. Some drivers can say which address was touched by the GPU when it was lost (VK_EXT_device_fault); npkvk_device.c writes that
+// down in lines of its own. All of it is only text from a program that has just failed: it is read as such, and nothing in it can do more than look odd.
+
+#[derive(Copy)]
+pub enum:VkFault = {
+    None;
+    Crashed;                // the driver's process has ended by itself
+    Hung;                   // it gave no answer in time and was killed
+    Nonsense;               // its answer can't be true
+    DeviceLost;             // the GPU was reset, or is gone
+    OutOfMemory;            // in the middle of a frame
+    Failed;                 // Vulkan said no, for a reason of its own
+    Refused;                // the driver didn't take a command: that is a mistake here
+};
+
+pub fixed int64:MOST_FAULT_ENTRIES = 8i64;
+pub fixed int64:MOST_FAULT_TEXT = 4096i64;
+
+// Where the GPU was: what it did there (0 nothing is known, 1 reading, 2 writing, 3 running, 4 to 6 an instruction), the address, and how exactly that is known.
+#[derive(Copy)]
+pub struct:FaultAddress = { int64:type; uint64:address; uint64:precision; };
+// Something that only the vendor can make sense of.
+#[derive(Copy)]
+pub struct:FaultVendor = { uint64:code; uint64:data; };
+
+pub struct:VkFaultReport = {
+    VkFault:kind;
+    int64:command;                      // that the device was lost at, and its number on the wire; -1 when that isn't known
+    int64:op;
+    int64:address_count;
+    FaultAddress[8]:address;
+    int64:vendor_count;
+    FaultVendor[8]:vendor;
+    buffer:text;                        // the end of what it has said, in whole lines
+};
+
+pub func:no_fault = VkFaultReport() never fails {
+    pass VkFaultReport{ kind: VkFault.None, command: -1i64, op: -1i64, address_count: 0i64, address: [], vendor_count: 0i64, vendor: [], text: buffer_new(0i64) };
+};
+
+pub func:fault_name = string(VkFault:f) never fails {
+    pick (f) {
+        (VkFault.None) { pass "nothing is wrong"; }, (VkFault.Crashed) { pass "the driver has crashed"; }, (VkFault.Hung) { pass "the driver gave no answer"; },
+        (VkFault.Nonsense) { pass "the driver answered nonsense"; }, (VkFault.DeviceLost) { pass "the device is lost"; }, (VkFault.OutOfMemory) { pass "out of memory"; }, (VkFault.Failed) { pass "Vulkan failed"; },
+        (VkFault.Refused) { pass "the driver refused a command"; }
+    }
+};
+
+// --- Reading its lines
+
+func:digit = int64(uint8:c) pure never fails {
+    if ((c >= 48u8) && (c <= 57u8)) { pass ((c => int64) - 48i64); }
+    if ((c >= 97u8) && (c <= 102u8)) { pass ((c => int64) - 87i64); }
+    pass 16i64;
+};
+
+// Whether the line begins like the pattern, in which a d stands for a decimal number and an x for a hexadecimal one, of at most 16 digits; a capital letter is a small one that means itself.
+#[derive(Copy)]
+struct:Match = { bool:good; uint64[3]:number; };
+func:match = Match(fixed uint8[]:line, string:pattern) never fails {
+    Match:m = Match{ good: false, number: [] };
+    fixed uint8[]:p = string_bytes(pattern);
+    int64:at = 0i64;
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < p.len) decreases (p.len - i) {
+        uint8:c = p[i];
+        if ((c == 100u8) || (c == 120u8)) {
+            int64:base = is (c == 100u8) : 10i64 : 16i64;
+            uint64:v = 0u64;
+            int64:k = 0i64;
+            while ((k < 16i64) && (at < line.len) && (raw digit(line[at]) < base)) decreases (16i64 - k) {
+                v = (v *% (base =>! uint64)) +% (raw digit(line[at]) =>! uint64);
+                at = at + 1i64;
+                k = k + 1i64;
+            }
+            if ((k == 0i64) || (n >= 3i64)) { pass m; }
+            m.number[n] = v;
+            n = n + 1i64;
+        }
+        else {
+            if ((c >= 65u8) && (c <= 90u8)) { c = c + 32u8; }
+            if (at >= line.len) { pass m; }
+            if (line[at] != c) { pass m; }
+            at = at + 1i64;
+        }
+        i = i + 1i64;
+    }
+    m.good = true;
+    pass m;
+};
+
+func:read_line = NIL(VkFaultReport->:r, fixed uint8[]:line) never fails {
+    Match:m = raw match(line, "npkvk fault: the Device is lost at comManD d (0Xx)");
+    if (m.good) {
+        if ((m.number[0i64] <= 1048576u64) && (m.number[1i64] <= 65535u64)) { r.command = m.number[0i64] =>! int64; r.op = m.number[1i64] =>! int64; }
+        pass NIL;
+    }
+    m = raw match(line, "npkvk aDDress: type=d aDDress=0Xx precision=0Xx");
+    if (m.good) {
+        if ((m.number[0i64] <= 6u64) && (r.address_count >= 0i64) && (r.address_count < MOST_FAULT_ENTRIES)) {
+            r.address[r.address_count] = FaultAddress{ type: m.number[0i64] =>! int64, address: m.number[1i64], precision: m.number[2i64] };
+            r.address_count = r.address_count + 1i64;
+        }
+        pass NIL;
+    }
+    m = raw match(line, "npkvk venDor: coDe=0Xx Data=0Xx");
+    if ((m.good) && (r.vendor_count >= 0i64) && (r.vendor_count < MOST_FAULT_ENTRIES)) {
+        r.vendor[r.vendor_count] = FaultVendor{ code: m.number[0i64], data: m.number[1i64] };
+        r.vendor_count = r.vendor_count + 1i64;
+    }
+    pass NIL;
+};
+
+// A report of what the driver has said at last. Characters that could do something to a terminal become question marks.
+pub func:read_fault = VkFaultReport(VkFault:kind, fixed uint8[]:said) never fails {
+    VkFaultReport:r = raw no_fault();
+    r.kind = kind;
+    int64:begins = 0i64;
+    int64:at = 0i64;
+    while (at <= said.len) decreases (said.len + 1i64 - at) {
+        bool:ends = (at == said.len);
+        if (!ends) { ends = (said[at] == 10u8); }
+        if (ends) {
+            drop read_line(@r, said[begins...at]);
+            begins = at + 1i64;
+        }
+        at = at + 1i64;
+    }
+    int64:from = 0i64;
+    if (said.len > MOST_FAULT_TEXT) {
+        from = said.len - MOST_FAULT_TEXT;
+        while ((from < said.len) && (said[from - 1i64] != 10u8)) decreases (said.len - from) { from = from + 1i64; }
+    }
+    int64:left = said.len - from;
+    buffer:text = buffer_new(left);
+    int64:n = 0i64;
+    while (n < left) decreases (left - n) {
+        uint8:c = said[from + n];
+        bool:plain = (((c >= 32u8) && (c < 127u8)) || (c == 10u8));
+        text[n] = is (plain) : c : 63u8;
+        n = n + 1i64;
+    }
+    r.text = move(text);
+    pass (move(r));
+};
+
+// --- For a log
+
+pub fixed int64:MOST_REPORT_BYTES = 5120i64;            // of fault_text
+
+func:add_byte = NIL(uint8[]:out, int64->:n, uint8:b) never fails {
+    int64:at = <-n;
+    if ((at >= 0i64) && (at < out.len)) { out[at] = b; <-n = at + 1i64; }
+    pass NIL;
+};
+func:add_text = NIL(uint8[]:out, int64->:n, string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop add_byte(out, n, b[i]); i = i + 1i64; }
+    pass NIL;
+};
+func:add_number = NIL(uint8[]:out, int64->:n, uint64:v, uint64:base) never fails {
+    uint8[20]:d = [];
+    int64:k = 0i64;
+    uint64:left = v;
+    while ((k < 20i64) && ((left > 0u64) || (k == 0i64))) decreases (20i64 - k) {
+        uint64:one = is (base == 16u64) : (left & 15u64) : (left % 10u64);
+        d[k] = (one + (is (one > 9u64) : 87u64 : 48u64)) =>! uint8;
+        left = is (base == 16u64) : (left >> 4u64) : (left / 10u64);
+        k = k + 1i64;
+    }
+    while (k > 0i64) decreases k { k = k - 1i64; drop add_byte(out, n, d[k]); }
+    pass NIL;
+};
+
+// The whole report as lines of text, as far as there is room for it: how many bytes that are.
+pub func:fault_text = int64(VkFaultReport->:r, uint8[]:out) never fails {
+    int64:n = 0i64;
+    drop add_text(out, @n, raw fault_name(r.kind));
+    if (r.command >= 0i64) {
+        drop add_text(out, @n, " at command ");
+        drop add_number(out, @n, r.command =>! uint64, 10u64);
+        drop add_text(out, @n, " (0x");
+        drop add_number(out, @n, r.op =>! uint64, 16u64);
+        drop add_text(out, @n, ")");
+    }
+    drop add_text(out, @n, "\n");
+    int64:i = 0i64;
+    while ((i < r.address_count) && (i < MOST_FAULT_ENTRIES)) decreases (MOST_FAULT_ENTRIES - i) {
+        FaultAddress:a = r.address[i];
+        drop add_text(out, @n, "  ");
+        pick (a.type) {
+            (1i64) { drop add_text(out, @n, "reading"); }, (2i64) { drop add_text(out, @n, "writing"); }, (3i64) { drop add_text(out, @n, "running"); },
+            (4i64, 5i64, 6i64) { drop add_text(out, @n, "an instruction"); }, (*) { drop add_text(out, @n, "something"); }
+        }
+        drop add_text(out, @n, " at 0x");
+        drop add_number(out, @n, a.address, 16u64);
+        drop add_text(out, @n, ", give or take 0x");
+        drop add_number(out, @n, a.precision, 16u64);
+        drop add_text(out, @n, "\n");
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while ((i < r.vendor_count) && (i < MOST_FAULT_ENTRIES)) decreases (MOST_FAULT_ENTRIES - i) {
+        drop add_text(out, @n, "  vendor: 0x");
+        drop add_number(out, @n, r.vendor[i].code, 16u64);
+        drop add_text(out, @n, ", 0x");
+        drop add_number(out, @n, r.vendor[i].data, 16u64);
+        drop add_text(out, @n, "\n");
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < r.text.len) decreases (r.text.len - i) { drop add_byte(out, @n, r.text[i]); i = i + 1i64; }
+    pass n;
+};

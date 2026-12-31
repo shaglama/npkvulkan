@@ -1,0 +1,341 @@
+mod:driver_supervisor;
+
+// Starts the driver, a program of its own that talks to Vulkan, and speaks with it. A vendor's code can crash or hang there without doing any harm here: that ends the driver, and nothing else. What
+// it says is believed only as far as it makes sense. After a failure nothing more can be asked of it; the one that is started next knows nothing of this one.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../contracts/types_limits.npk".*;
+use "../contracts/wire_opcodes.npk".*;
+use "../encode/cmd_stream.npk".{CmdEncoder};
+use "./driver_interface.npk".*;
+use "./shm_arena.npk".*;
+use "./telemetry_fault.npk".*;
+
+pub struct:DriverSupervisor = {
+    Bridge:bridge;
+    DeviceCaps:caps;
+    VkDeadlines:deadlines;
+    SharedGpuSlab:slab;                 // of the next call
+    int64:signalled;                    // the last value of the timeline that a call was given
+    int64:completed;                    // and the last one that is known to be reached
+    int64:calls;
+    int64:wire_ns;                      // in all calls together
+    VkFaultReport:fault;                // why nothing more can be asked of it
+};
+
+// --- What a call gives back
+
+// The driver's own numbers: `code` is 0 for a call that did all, and `value` its result; else one of R_*, and `command` where it stopped. -1 for a word that means nothing.
+#[derive(Copy)]
+pub struct:CallEnd = { int64:value; int64:code; int64:command; };
+
+pub func:read_end = CallEnd(int64:word) pure never fails {
+    if (word >= 0i64) { pass CallEnd{ value: word, code: 0i64, command: -1i64 }; }
+    CallEnd:none = CallEnd{ value: 0i64, code: -1i64, command: -1i64 };
+    if (word < -33554432i64) { pass none; }                 // no call has so many commands
+    int64:u = 0i64 - word;
+    int64:code = u & 255i64;
+    int64:command = (u >> 8i64) - 1i64;
+    if ((code < R_TIMEOUT) || (code > R_UNSUPPORTED) || (command < 0i64)) { pass none; }
+    pass CallEnd{ value: 0i64, code: code, command: command };
+};
+
+// --- What the driver says of the device
+
+pub struct:CapsRead = { bool:good; DeviceCaps:caps; };
+
+func:in_range = bool(int64:v, int64:least, int64:most) pure never fails { pass ((v >= least) && (v <= most)); };
+func:is_power = bool(int64:v) pure never fails { pass ((v > 0i64) && ((v & (v - 1i64)) == 0i64)); };
+
+func:no_caps = DeviceCaps() never fails {
+    pass DeviceCaps{ api_version: 0i64, vendor: 0i64, device: 0i64, driver_id: 0i64, driver_version: 0i64, cache_uuid: [], name: [], name_len: 0i64, is_cpu_device: false, max_push_const_bytes: 128i64,
+                     buf_img_granularity: 1i64, non_coherent_atom: 1i64, max_image_side: 4096i64, max_workgroup_invocations: 128i64, min_uniform_align: 256i64, min_storage_align: 256i64,
+                     max_bindless_images: 0i64, device_bytes: 0i64, memory_types: 0i64, memory_flags: [], timestamp_bits: 0i64, timestamp_ns_1024: 1024i64, host_image_copy: false, maintenance5: false,
+                     dual_src_blend: false, device_fault: false, demote: false, pipeline_robustness: false, sampler_ycbcr: false, can_present_x11: false, can_export_dmabuf: false, same_device_as_display: false,
+                     implicit_sync: false, present_is_copy: false, transparent_surface: false, headless_surface: false, validation: false };
+};
+
+// Every number has to be one that Vulkan allows, for a version that was asked for.
+pub func:read_caps = CapsRead(fixed int64[]:w, int64:most_version) never fails {
+    DeviceCaps:c = raw no_caps();
+    if ((w.len != CAPS_WORDS) || (w[0i64] != CAPS_MAGIC)) { pass CapsRead{ good: false, caps: move(c) }; }
+    bool:good = true;
+    c.api_version = w[1i64];
+    c.driver_version = w[2i64];
+    c.vendor = w[3i64];
+    c.device = w[4i64];
+    c.driver_id = w[5i64];
+    good = ((raw in_range(c.api_version, VULKAN_1_3, most_version)) && (raw in_range(c.driver_version, 0i64, 4294967295i64)) && (raw in_range(c.vendor, 0i64, 4294967295i64))
+            && (raw in_range(c.device, 0i64, 4294967295i64)) && (raw in_range(c.driver_id, 0i64, 2147483647i64)));
+    int64:i = 0i64;
+    while (i < 16i64) decreases (16i64 - i) { c.cache_uuid[i] = (((w[6i64 + (i >> 3i64)] =>! uint64) >> ((8i64 * (i & 7i64)) =>! uint64)) & 255u64) =>! uint8; i = i + 1i64; }
+    int64:n = w[8i64];
+    good = (good && (raw in_range(n, 0i64, 64i64)));
+    i = 0i64;
+    while ((i < 64i64) && (i < n)) decreases (64i64 - i) {
+        uint8:one = (((w[CAPS_NAME + (i >> 3i64)] =>! uint64) >> ((8i64 * (i & 7i64)) =>! uint64)) & 255u64) =>! uint8;
+        c.name[i] = is ((one >= 32u8) && (one != 127u8)) : one : 63u8;
+        i = i + 1i64;
+    }
+    c.name_len = i;
+    c.max_push_const_bytes = w[CAPS_NUMBERS];
+    c.buf_img_granularity = w[CAPS_NUMBERS + 1i64];
+    c.non_coherent_atom = w[CAPS_NUMBERS + 2i64];
+    c.max_image_side = w[CAPS_NUMBERS + 3i64];
+    c.max_workgroup_invocations = w[CAPS_NUMBERS + 4i64];
+    c.min_uniform_align = w[CAPS_NUMBERS + 5i64];
+    c.min_storage_align = w[CAPS_NUMBERS + 6i64];
+    c.max_bindless_images = w[CAPS_NUMBERS + 7i64];
+    c.device_bytes = w[CAPS_NUMBERS + 8i64];
+    c.memory_types = w[CAPS_NUMBERS + 9i64];
+    good = (good && (raw in_range(c.max_push_const_bytes, 128i64, MOST_PUSH_BYTES)) && ((c.max_push_const_bytes & 3i64) == 0i64) && (raw is_power(c.buf_img_granularity)) && (c.buf_img_granularity <= 131072i64)
+            && (raw is_power(c.non_coherent_atom)) && (c.non_coherent_atom <= 256i64) && (raw in_range(c.max_image_side, 4096i64, 1048576i64)) && (raw in_range(c.max_workgroup_invocations, 128i64, 1048576i64))
+            && (raw is_power(c.min_uniform_align)) && (c.min_uniform_align <= 256i64) && (raw is_power(c.min_storage_align)) && (c.min_storage_align <= 256i64) && (raw in_range(c.max_bindless_images, 1i64, 4096i64))
+            && (raw in_range(c.device_bytes, 0i64, 1152921504606846976i64)) && (raw in_range(c.memory_types, 1i64, MOST_MEMORY_TYPES)));
+    if (c.max_image_side > 65535i64) { c.max_image_side = 65535i64; }           // the wire has no more
+    bool:visible = false;
+    bool:near = false;
+    i = 0i64;
+    while (i < MOST_MEMORY_TYPES) decreases (MOST_MEMORY_TYPES - i) {
+        int64:flags = w[CAPS_TYPES + i];
+        c.memory_flags[i] = flags;
+        good = (good && (raw in_range(flags, 0i64, is (i < c.memory_types) : 65535i64 : 0i64)));
+        visible = (visible || ((flags & 6i64) == 6i64));
+        near = (near || ((flags & 1i64) == 1i64));
+        i = i + 1i64;
+    }
+    c.timestamp_bits = w[CAPS_TICKS];
+    c.timestamp_ns_1024 = w[CAPS_TICKS + 1i64];
+    good = (good && visible && near && ((c.timestamp_bits == 0i64) || (raw in_range(c.timestamp_bits, 36i64, 64i64))) && (raw in_range(c.timestamp_ns_1024, 0i64, 1099511627776i64)));
+    bool[16]:can = [];
+    i = 0i64;
+    while (i < CAPS_FLAG_COUNT) decreases (CAPS_FLAG_COUNT - i) {
+        good = (good && (raw in_range(w[CAPS_FLAGS + i], 0i64, 1i64)));
+        can[i] = (w[CAPS_FLAGS + i] == 1i64);
+        i = i + 1i64;
+    }
+    c.is_cpu_device = can[0i64];
+    c.host_image_copy = can[1i64];
+    c.maintenance5 = can[2i64];
+    c.dual_src_blend = can[3i64];
+    c.device_fault = can[4i64];
+    c.demote = can[5i64];
+    c.pipeline_robustness = can[6i64];
+    c.sampler_ycbcr = can[7i64];
+    c.can_present_x11 = can[8i64];
+    c.can_export_dmabuf = can[9i64];
+    c.same_device_as_display = can[10i64];
+    c.implicit_sync = can[11i64];
+    c.present_is_copy = can[12i64];
+    c.transparent_surface = can[13i64];
+    c.headless_surface = can[14i64];
+    c.validation = can[15i64];
+    pass CapsRead{ good: good, caps: move(c) };
+};
+
+// --- What the driver is started with
+
+// NAME=value and a 0, one behind the other. The bridge starts a driver with no environment at all; these are the names that npkvk_drv.c takes.
+pub struct:DriverEnv = { List<uint8>:bytes; };
+pub func:driver_env = DriverEnv() never fails { pass DriverEnv{ bytes: raw list_init::<uint8>(256i64) }; };
+
+pub func:env_add = NIL(DriverEnv->:e, fixed uint8[]:name, fixed uint8[]:value) never fails {
+    int64:i = 0i64;
+    while (i < name.len) decreases (name.len - i) { drop list_push(@e.bytes, name[i]); i = i + 1i64; }
+    drop list_push(@e.bytes, 61u8);
+    i = 0i64;
+    while ((i < value.len) && (value[i] != 0u8)) decreases (value.len - i) { drop list_push(@e.bytes, value[i]); i = i + 1i64; }
+    drop list_push(@e.bytes, 0u8);
+    pass NIL;
+};
+pub func:env_add_number = NIL(DriverEnv->:e, string:name, int64:value) never fails {
+    uint8[20]:d = [];
+    int64:n = 20i64;
+    int64:v = is (value < 0i64) : 0i64 : value;
+    while ((n > 0i64) && ((v > 0i64) || (n == 20i64))) decreases n { n = n - 1i64; d[n] = (48i64 + (v % 10i64)) =>! uint8; v = v / 10i64; }
+    drop env_add(e, string_bytes(name), d[n...20i64]);
+    pass NIL;
+};
+
+fixed string[22]:FROM_HOST = ["XDG_RUNTIME_DIR", "DISPLAY", "XAUTHORITY", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "VK_DRIVER_FILES", "VK_ICD_FILENAMES",
+                              "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "VK_LOADER_LAYERS_DISABLE", "MESA_VK_DEVICE_SELECT", "LP_NUM_THREADS",
+                              "MESA_SHADER_CACHE_DIR", "DRI_PRIME", "__NV_PRIME_RENDER_OFFLOAD", "__VK_LAYER_NV_optimus"];
+
+func:is_named = bool(fixed uint8[]:entry, fixed uint8[]:name) never fails {
+    if ((entry.len <= name.len) || (entry[name.len] != 61u8)) { pass false; }
+    int64:i = 0i64;
+    while (i < name.len) decreases (name.len - i) { if (entry[i] != name[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+// Those of this program's own environment that a driver has a use for.
+pub func:env_of_this_program = NIL(DriverEnv->:e) never fails {
+    cstring[]:all = environ();
+    int64:i = 0i64;
+    while (i < all.len) decreases (all.len - i) {
+        string:one = string_from_bytes(all[i].ptr, all[i].len);
+        fixed uint8[]:entry = string_bytes(one);
+        int64:k = 0i64;
+        while (k < 22i64) decreases (22i64 - k) {
+            fixed uint8[]:name = string_bytes(FROM_HOST[k]);
+            if (raw is_named(entry, name)) { drop env_add(e, name, entry[(name.len + 1i64)...entry.len]); }
+            k = k + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Its life
+
+func:ms = Duration(int64:n) never fails { pass (raw duration_ns(1000000i64 * n)); };
+
+// All that was written down, as the bytes that the stub of the interface wants.
+func:bytes_of = uint8[](CmdEncoder->:e) never fails {
+    int64[]:w = e.words[0i64...e.words.count];
+    pass #wild_slice<uint8>((w.ptr) =>! wild uint8->, 8i64 * w.len);
+};
+
+// Ends a driver at once. For one that hangs, or that says what can't be true: it isn't asked.
+func:kill = NIL(DriverSupervisor->:s) never fails {
+    if (!(s.bridge.closed)) {
+        Result<int64>:k = sys(raw SYS_PIDFD_SEND_SIGNAL(), (s.bridge.pidfd.value) => int64, raw SIGKILL(), 0i64, 0i64);
+        if (k.is_error) { }
+    }
+    pass NIL;
+};
+
+pub func:is_lost = bool(DriverSupervisor->:s) never fails { pick (s.fault.kind) { (VkFault.None) { pass false; }, (*) { pass true; } } };
+
+// All that the driver has said until now: what the bridge has read at its last call, and what is there to be read since.
+func:last_words = List<uint8>(Bridge->:b) never fails {
+    List<uint8>:all = raw list_init::<uint8>(1024i64);
+    if (b.closed) { pass (move(all)); }
+    string:t = bridge_stderr_tail(b) ?| "";
+    fixed uint8[]:known = string_bytes(t);
+    int64:i = 0i64;
+    while (i < known.len) decreases (known.len - i) { drop list_push(@all, known[i]); i = i + 1i64; }
+    wild int8->:more = alloc(4096i64);
+    int64:rounds = 16i64;               // as much as a pipe holds
+    while (rounds > 0i64) decreases rounds {
+        rounds = rounds - 1i64;
+        Result<int64>:r = read(b.child_stderr.value, more, 4096i64);        // never waits
+        int64:n = r ?| 0i64;
+        if (n <= 0i64) { rounds = 0i64; }
+        i = 0i64;
+        while ((i < n) && (i < 4096i64)) decreases (4096i64 - i) { drop list_push(@all, (<-(#ptr_add<int8>(more, i))) =>! uint8); i = i + 1i64; }
+    }
+    dalloc(more);
+    pass (move(all));
+};
+
+// From now on every call fails. What the driver has said is kept.
+func:lose = NIL(DriverSupervisor->:s, VkFault:why) never fails {
+    if (raw is_lost(s)) { pass NIL; }
+    List<uint8>:said = raw last_words(@s.bridge);
+    s.fault = raw read_fault(why, said[0i64...said.count]);
+    pass NIL;
+};
+// The same for something that is known here and not there.
+pub func:give_up_driver = NIL(DriverSupervisor->:s, VkFault:why) never fails { drop lose(s, why); drop kill(s); pass NIL; };
+
+// Whether it is still to be used: it was not lost, and its process is there.
+pub func:check_driver_health = bool(DriverSupervisor->:s) never fails {
+    if ((raw is_lost(s)) || (s.bridge.closed) || (s.bridge.poisoned)) { pass false; }
+    Result<int64>:r = sys(raw SYS_PIDFD_SEND_SIGNAL(), (s.bridge.pidfd.value) => int64, 0i64, 0i64, 0i64);
+    pass (!r.is_error);
+};
+// The number of its process, or 0 when there is none.
+pub func:driver_pid = int64(DriverSupervisor->:s) never fails { pass (is (s.bridge.closed) : 0i64 : ((s.bridge.child) => int64)); };
+
+// Starts the driver, and has it take a device of Vulkan `most_version` or less, but at least 1.3. Fails EVkUnsupported when there is none that is good enough, and with an error of the bridge when
+// the driver can't be started. Nothing is left running then.
+pub async func:spawn_vk_driver = DriverSupervisor(Path:program, VkDeadlines:deadlines, int64:most_version, DriverEnv->:environment) {
+    Bridge:b = relay (await spawn_driver(program, SHARED_BYTES, RING_SLOTS, raw npkvk_drv_iface_hash(), raw ms(deadlines.handshake_ms)));
+    DriverSupervisor:s = DriverSupervisor{ bridge: move(b), caps: raw no_caps(), deadlines: deadlines, slab: raw empty_slab(), signalled: 0i64, completed: 0i64, calls: 0i64, wire_ns: 0i64,
+                                           fault: raw no_fault() };
+    if (!(raw verify_shm_extent(@s.bridge))) { drop bridge_reap(@s.bridge); fail EDriverSpawn; }
+    int64:at = raw reply_slice(@s.slab, CAPS_WORDS);
+    Result<int64>:r = await vkdrv_handshake_caps(@s.bridge, most_version, environment.bytes[0i64...environment.bytes.count], at, raw ms(deadlines.device_ms));
+    if (r.is_error) { Error:why = r.err; drop bridge_reap(@s.bridge); fail why; }
+    CallEnd:over = raw read_end(r.value);
+    if (over.code != 0i64) {
+        drop bridge_reap(@s.bridge);
+        pick (over.code) { (R_UNSUPPORTED) { fail EVkUnsupported; }, (R_OUT_OF_MEMORY) { fail EVkOutOfMemory; }, (R_DEVICE_LOST) { fail EVkDeviceLost; }, (-1i64) { fail EDriverProtocol; }, (*) { fail EVkFailed; } }
+    }
+    int64[96]:w = [];
+    bool:copied = raw get_words(@s.bridge, at, w[0i64...96i64]);
+    CapsRead:c = raw read_caps(w[0i64...96i64], most_version);
+    if ((!copied) || (!c.good) || (over.value != 0i64)) { drop bridge_reap(@s.bridge); fail EDriverProtocol; }
+    s.caps = move(c.caps);
+    s.slab = raw empty_slab();
+    pass (move(s));
+};
+
+// Ends it: it may finish what it does and leave, but no longer than `within`. Always works, also for one that is lost.
+pub async func:reap_vk_driver = NIL(DriverSupervisor->:s, Duration:within) {
+    if (s.bridge.closed) { pass NIL; }
+    if (raw is_lost(s)) { drop bridge_reap(@s.bridge); pass NIL; }
+    drop lose(s, VkFault.None);
+    Result<NIL>:r = await bridge_close(@s.bridge, within);
+    if (r.is_error) { }
+    drop bridge_reap(@s.bridge);
+    pass NIL;
+};
+
+// --- Calls
+
+// What all of them have in common: whether the driver is there at all, and what its answer means.
+func:may_call = NIL(DriverSupervisor->:s) { if ((raw is_lost(s)) || (s.bridge.closed)) { fail EVkContextLost; } pass NIL; };
+
+func:lost_by = VkFault(Error:e) never fails {
+    pick (e) { (EDriverFault) { pass VkFault.Crashed; }, (EDriverDeadline) { pass VkFault.Hung; }, (EDriverError) { pass VkFault.Refused; }, (*) { pass VkFault.Nonsense; } }
+};
+
+func:finish_call = CallEnd(DriverSupervisor->:s, move Result<int64>:r, int64:commands, int64:signals) {
+    s.slab = raw empty_slab();
+    if (r.is_error) {
+        Error:why = r.err;
+        drop lose(s, raw lost_by(why));
+        fail why;
+    }
+    CallEnd:over = raw read_end(r.value);
+    if (signals > s.signalled) { s.signalled = signals; }
+    bool:sense = is (over.code == 0i64) : ((over.value >= s.completed) && (over.value <= s.signalled)) : ((over.code > 0i64) && (over.command <= commands));
+    if (!sense) {
+        drop give_up_driver(s, VkFault.Nonsense);
+        fail EDriverProtocol;
+    }
+    if (over.code == 0i64) { s.completed = over.value; }
+    if (over.code == R_DEVICE_LOST) { drop lose(s, VkFault.DeviceLost); fail EVkDeviceLost; }
+    pass over;
+};
+
+// What an encoder has written down. `timeline` is the value that says that the GPU is done with them, larger than any before, or 0 when it has nothing to do with them. `within_ms`: no
+// deadline of a frame, but the time after which the driver is taken for dead.
+pub async func:vk_call = CallEnd(DriverSupervisor->:s, CmdEncoder->:e, int64:timeline, int64:within_ms) {
+    relay may_call(s);
+    int64:began = mono_now();
+    Result<int64>:r = await vkdrv_submit_batch(@s.bridge, raw bytes_of(e), timeline, raw ms(within_ms));
+    s.calls = s.calls + 1i64;
+    s.wire_ns = s.wire_ns + ((mono_now()) - began);
+    pass (relay finish_call(s, move(r), e.commands, timeline));
+};
+
+// Waits until the timeline is at `least`, but no longer than the driver's own limit: then `code` is R_TIMEOUT.
+pub async func:vk_wait = CallEnd(DriverSupervisor->:s, int64:least) {
+    relay may_call(s);
+    int64:began = mono_now();
+    Result<int64>:r = await vkdrv_poll_timeline(@s.bridge, least, raw ms(s.deadlines.call_ms));
+    s.calls = s.calls + 1i64;
+    s.wire_ns = s.wire_ns + ((mono_now()) - began);
+    pass (relay finish_call(s, move(r), 0i64, 0i64));
+};
+
+// Commands and what is to be shown when they are done.
+pub async func:vk_call_present = CallEnd(DriverSupervisor->:s, int64:swapchain, int64:index, CmdEncoder->:e, int64:timeline) {
+    relay may_call(s);
+    int64:began = mono_now();
+    Result<int64>:r = await vkdrv_present_frame(@s.bridge, swapchain, index, raw bytes_of(e), timeline, raw ms(s.deadlines.call_ms));
+    s.calls = s.calls + 1i64;
+    s.wire_ns = s.wire_ns + ((mono_now()) - began);
+    pass (relay finish_call(s, move(r), e.commands, timeline));
+};

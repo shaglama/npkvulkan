@@ -17,7 +17,7 @@ concurrency:
 jobs:
   gates:
     name: gates ${{ matrix.part }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/npkvulkan-tools
-          key: npkvulkan-tools-ubuntu-24.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkvulkan/.github/ci/**') }}
+          key: npkvulkan-tools-ubuntu-26.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkvulkan/.github/ci/**') }}
 
       - name: Set up pinned tools
         run: bash .github/ci/setup-tools.sh "$HOME/npkvulkan-tools"
