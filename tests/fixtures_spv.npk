@@ -213,9 +213,26 @@ pub func:sum_compute = List<uint32>() never fails {
 };
 
 pub fixed int64:FIXTURES = 5i64;
+// The image and the sampler that are pushed as binding 1 of set 2, times the colour.
+pub func:pushed_fragment = List<uint32>() never fails {
+    SpirvBuilder:b = raw spirv_builder();
+    Types:t = raw types_of(@b);
+    uint32:sampled = raw op_type_sampled_image(@b, raw op_type_image_2d(@b, t.f32, false, 0u32));
+    uint32:picture = raw op_resource(@b, CLASS_UNIFORM_CONSTANT, sampled, 2u32, 1u32);
+    uint32:colour = raw op_location(@b, CLASS_INPUT, t.vec4, 0u32);
+    uint32:where_in = raw op_location(@b, CLASS_INPUT, t.vec2, 1u32);
+    uint32:out = raw op_location(@b, CLASS_OUTPUT, t.vec4, 0u32);
+    uint32:main_id = raw op_function(@b, t.nothing, t.run);
+    drop op_label(@b, raw new_id(@b));
+    uint32:v = raw op2(@b, SPV_SAMPLE, t.vec4, raw op1(@b, SPV_LOAD, sampled, picture), raw op1(@b, SPV_LOAD, t.vec2, where_in));
+    drop effect2(@b, SPV_STORE, out, raw op2(@b, SPV_F_MUL, t.vec4, v, raw op1(@b, SPV_LOAD, t.vec4, colour)));
+    uint32[4]:interface = [picture, colour, where_in, out];
+    pass (raw finish(@b, MODEL_FRAGMENT, main_id, interface[0i64...4i64]));
+};
 pub func:fixture = List<uint32>(int64:i) never fails {
     pick (i) {
         (0i64) { pass (raw quad_vertex()); }, (1i64) { pass (raw colour_fragment()); }, (2i64) { pass (raw image_fragment()); }, (3i64) { pass (raw two_colour_fragment()); },
+        (5i64) { pass (raw pushed_fragment()); },
         (*) { pass (raw sum_compute()); }
     }
 };

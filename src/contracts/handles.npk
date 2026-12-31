@@ -109,6 +109,20 @@ pub func:collect_handle = Collected(HandleTable->:t, uint64:completed) never fai
     pass Collected{ some: true, handle: GpuHandle{ slot: slot, gen: gen }, kind: p.kind };
 };
 
+// One that the driver never had, or has forgotten by itself: its place is free at once.
+pub func:drop_handle = bool(HandleTable->:t, int32:slot, uint32:gen, HandleKind:kind) never fails {
+    if (!(raw is_live(t, slot, gen, kind))) { pass false; }
+    int64:i = slot => int64;
+    t.places[i].kind = HandleKind.Nothing;
+    t.live = t.live - 1i64;
+    if (gen < 4294967295u32) {
+        t.places[i].gen = gen + 1u32;
+        t.places[i].next = t.free;
+        t.free = slot;
+    }
+    pass true;
+};
+
 // A generation that no handle of this table has had: the seed for the next one.
 pub func:next_seed = uint32(HandleTable->:t) never fails {
     uint32:most = t.seed;

@@ -375,7 +375,7 @@ static VkResult make_view(const struct thing *t, uint32_t format, uint32_t level
     return vk.vkCreateImageView(drv.device, &how, NULL, out);
 }
 /* The ways to look at an image that its uses ask for. */
-static VkResult make_views(struct thing *t) {
+VkResult make_views(struct thing *t) {
     const VkImageUsageFlags drawn = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     const VkImageUsageFlags read = t->i.usage & VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags one = t->i.usage & (drawn | VK_IMAGE_USAGE_STORAGE_BIT);
@@ -879,7 +879,10 @@ void destroy_thing(struct thing *t) {
         vk.vkDestroyImageView(d, t->i.whole, NULL);
         vk.vkDestroyImageView(d, t->i.target, NULL);
         vk.vkDestroyImageView(d, t->i.second, NULL);
-        if (!t->i.foreign) vk.vkDestroyImage(d, t->i.image, NULL);
+        t->i.whole = t->i.target = t->i.second = VK_NULL_HANDLE;
+        if (t->i.pool) forget_pool_image(t);
+        else if (!t->i.foreign) vk.vkDestroyImage(d, t->i.image, NULL);
+        t->i.image = VK_NULL_HANDLE;
         break;
     case MEMORY:
         vk.vkFreeMemory(d, t->m.memory, NULL);
@@ -894,8 +897,8 @@ void destroy_thing(struct thing *t) {
         vk.vkDestroyDescriptorSetLayout(d, t->l.pushed, NULL);
         break;
     case PIPELINE: vk.vkDestroyPipeline(d, t->p.pipeline, NULL); break;
+    case SWAPCHAIN: destroy_surface(t->surface); break;
     case NOTHING:
-    case SWAPCHAIN:
     case SESSION: break;
     }
 }
@@ -903,7 +906,11 @@ static bool check_destroy(const int64_t *f) {
     struct thing *t = find_any(f[0]);
     if (!t) return false;
     if (t->users) return refuse("%u things still need %u/%u", t->users, place_of(t), t->gen);
-    if (t->kind == IMAGE && t->i.foreign) return refuse("this image goes with its surface");
+    if (t->kind == IMAGE && t->i.foreign && !t->i.pool) return refuse("this image goes with its surface");
+    if (t->kind == SWAPCHAIN) {
+        if (t->state != LIVE) return refuse("that was only just made");
+        plan_surface_gone(t->surface);
+    }
     plan_gone(t);
     return true;
 }

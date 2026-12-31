@@ -1,0 +1,115 @@
+mod:wp22_pool;
+
+use "../../nitpick/lib/nbridge.npk".*;
+use "../src/contracts/types_limits.npk".*;
+use "../src/wsi/dmabuf_export.npk".*;
+use "./batch.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+// Whose image is whose, without a driver. Steps of two numbers: 0 the next frame begins, for which an image is made where there is none; 1 it has been shown; 2 an image is with somebody else; 3 it comes
+// back; 4 there is another size.
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) unbounded {
+        Case:c = raw case_at(b, at);
+        Out:o = raw out_make();
+        if (c.n[0i64] == 1i64) {
+            // Whether the layout of an image can be true
+            DmaBufSwapPool:p = raw no_pool();
+            p.modifier_count = 2i64;
+            p.modifiers[1i64] = 77i64;
+            int64:q = c.from;
+            while (q + 104i64 <= c.to) decreases (c.to - q) {
+                int64[13]:v = [];
+                int64:i = 0i64;
+                while (i < 13i64) decreases (13i64 - i) { v[i] = raw get64(b, q + (8i64 * i)); i = i + 1i64; }
+                DmaBufImage:f = DmaBufImage{ file: 5i64, fourcc: FOURCC_XRGB8888, modifier: v[0i64], width: v[1i64], height: v[2i64], plane_count: v[3i64], offset: [v[4i64], v[5i64], v[6i64], v[7i64]],
+                                             pitch: [v[8i64], v[9i64], v[10i64], v[11i64]] };
+                drop put64(@o, is (raw is_good_file(@p, f, v[12i64])) : 1i64 : 0i64);
+                q = q + 104i64;
+            }
+        }
+        else {
+            DmaBufSwapPool:p = raw no_pool();
+            int64:q = c.from;
+            int64:made = 0i64;
+            while (q + 16i64 <= c.to) decreases (c.to - q) {
+                int64:n = raw get64(b, q + 8i64);
+                pick (raw get64(b, q)) {
+                    (0i64) {
+                        PoolChoice:k = raw pool_choice(@p);
+                        int64:i = k.at;
+                        if (k.make >= 0i64) { i = k.make; made = made + 1i64; p.images[i].there = true; p.images[i].past = false; p.images[i].busy = false; p.images[i].shown = 0i64; p.images[i].handle = made; }
+                        p.taken = i;
+                        drop put64(@o, i);
+                        drop put64(@o, raw pool_age(@p, i));
+                        drop put64(@o, is (i >= 0i64) : p.images[i].handle : 0i64);
+                    },
+                    (1i64) { drop pool_shown(@p, p.taken); drop put64(@o, p.taken); },
+                    (2i64) { drop put64(@o, is (raw pool_submitted(@p, n)) : 1i64 : 0i64); },
+                    (3i64) {
+                        Returned:r = raw pool_returned(@p, n);
+                        if (r.goes) { p.images[n].there = false; }
+                        drop put64(@o, (is (r.ok) : 1i64 : 0i64) + (is (r.goes) : 2i64 : 0i64));
+                    },
+                    (*) {
+                        int64:gone = 0i64;
+                        int64:i = raw pool_retire(@p);
+                        while (i >= 0i64) unbounded { gone = gone | (1i64 << i); p.images[i].there = false; i = raw pool_retire(@p); }
+                        drop put64(@o, gone);
+                    }
+                }
+                q = q + 16i64;
+            }
+        }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        at = c.to;
+    }
+    pass NIL;
+};
+
+// Whatever the driver says of a file
+pub func:proof_file = int32() never fails {
+    DmaBufSwapPool:p = raw no_pool();
+    p.modifier_count = raw veil_any(20i64);
+    DmaBufImage:f = DmaBufImage{ file: 5i64, fourcc: 0i64, modifier: raw veil_any(1i64), width: raw veil_any(2i64), height: raw veil_any(3i64), plane_count: raw veil_any(4i64),
+                                 offset: [raw veil_any(5i64), raw veil_any(6i64), raw veil_any(7i64), raw veil_any(8i64)], pitch: [raw veil_any(9i64), raw veil_any(10i64), raw veil_any(11i64), raw veil_any(12i64)] };
+    if (raw is_good_file(@p, f, raw veil_any(13i64))) { if (f.width > 65535i64) { pass 1i32; } }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len == 2i64) { drop run(string_from_bytes(argv[1i64].ptr, argv[1i64].len)); exit 0i32; }
+    exit raw proof_file();
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EDriverSpawn)      { exit 118i32; },
+        (EDriverFault)      { exit 119i32; },
+        (EDriverDeadline)   { exit 120i32; },
+        (EDriverProtocol)   { exit 121i32; },
+        (EDriverError)      { exit 122i32; },
+        (EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, DeadlineExceeded) { exit 123i32; },
+        (EVkContextLost, EVkDeviceLost, EVkUnsupported, EVkOutOfMemory, EVkFailed, EVkBadUse) { exit 124i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

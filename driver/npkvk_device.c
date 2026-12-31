@@ -247,6 +247,7 @@ static const char *look_at(struct candidate *c, uint32_t most_api) {
     if (c->api > most_api) c->api = most_api;
     if (c->api < VK_API_VERSION_1_3) return "Vulkan 1.3";
     if (!find_family(c)) return "a queue for all";
+    if (!can_show(c->physical, c->family)) return "way into these windows";
     if (vk.vkEnumerateDeviceExtensionProperties(c->physical, NULL, &c->extension_count, NULL) != VK_SUCCESS)
         return "extensions";
     c->extensions = calloc(c->extension_count + 1, sizeof *c->extensions);
@@ -379,11 +380,24 @@ static void choose_features(struct features *to, const struct candidate *c) {
 #undef KEEP1
 }
 
+/* Whether the end of a frame can be made a file that the kernel understands, and the other way round. */
+static bool sync_files_work(void) {
+    const VkPhysicalDeviceExternalSemaphoreInfo asked = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+    VkExternalSemaphoreProperties can = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    vk.vkGetPhysicalDeviceExternalSemaphoreProperties(drv.physical, &asked, &can);
+    const VkExternalSemaphoreFeatureFlags both =
+        VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+    return (can.externalSemaphoreFeatures & both) == both;
+}
+
 int open_device(uint32_t most_api) {
     int code = open_instance(most_api);
     if (code) return code;
     struct candidate *c = calloc(1, sizeof *c);
     if (!c) return NPKVK_R_OUT_OF_MEMORY;
+    open_windows();
     code = choose(c, most_api);
     if (code) {
         free(c->extensions);
@@ -474,7 +488,10 @@ int open_device(uint32_t most_api) {
                                 has(c, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
         drv.same_device = c->on_display;
         drv.implicit_sync = has(c, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) &&
-                            c->v12.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+                            c->v12.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY && sync_files_work();
+        drv.two_format_swapchains = has(c, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME);
+        drv.incremental_present = has(c, VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME);
+        drv.foreign_queues = has(c, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
         if (!make_common_things()) code = NPKVK_R_OUT_OF_MEMORY;
     }
     free(c->extensions);
@@ -486,8 +503,11 @@ void close_device(void) {
     if (drv.device) {
         /* The host has asked for all that it wants to have done; it kills this process if it takes too long */
         vk.vkDeviceWaitIdle(drv.device);
+        for (uint32_t i = 0; i < MOST_THINGS; i++) /* their images go with them */
+            if (drv.things[i].state == LIVE && drv.things[i].kind == SWAPCHAIN) destroy_thing(&drv.things[i]);
         for (uint32_t i = 0; i < MOST_THINGS; i++)
-            if (drv.things[i].state == LIVE && drv.things[i].kind != MEMORY) destroy_thing(&drv.things[i]);
+            if (drv.things[i].state == LIVE && drv.things[i].kind != MEMORY && drv.things[i].kind != SWAPCHAIN)
+                destroy_thing(&drv.things[i]);
         for (uint32_t i = 0; i < MOST_THINGS; i++)
             if (drv.things[i].state == LIVE && drv.things[i].kind == MEMORY) destroy_thing(&drv.things[i]);
         for (int i = 0; i < COMMAND_SLOTS; i++) {
@@ -504,6 +524,7 @@ void close_device(void) {
     }
     if (drv.messenger) vk.vkDestroyDebugUtilsMessengerEXT(drv.instance, drv.messenger, NULL);
     if (drv.instance) vk.vkDestroyInstance(drv.instance, NULL);
+    close_windows();
     if (drv.errors || drv.warnings)
         fprintf(stderr, "npkvk: %llu errors and %llu warnings of the validation layer\n",
                 (unsigned long long)drv.errors, (unsigned long long)drv.warnings);
@@ -545,7 +566,7 @@ void write_caps(int64_t at) {
     const bool can[NPKVK_CAPS_FLAG_COUNT] = {
         drv.cpu_device, drv.host_image_copy, drv.maintenance5, drv.dual_source, drv.device_fault, drv.demote,
         drv.pipeline_robustness, drv.ycbcr, drv.can_present_x11, drv.can_export_dmabuf, drv.same_device,
-        drv.implicit_sync, drv.present_is_copy, drv.transparent_surface, drv.headless_surface, drv.validation,
+        drv.implicit_sync, drv.present_is_copy, drv.headless_surface, drv.validation,
     };
     for (int i = 0; i < NPKVK_CAPS_FLAG_COUNT; i++) w[NPKVK_CAPS_FLAGS + i] = can[i];
     reply(at, w, NPKVK_CAPS_WORDS);

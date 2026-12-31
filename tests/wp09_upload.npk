@@ -47,7 +47,8 @@ func:run = NIL(string:path) never fails {
             },
             (2i64) {
                 CmdEncoder:e = raw cmd_encoder();
-                BindlessTextureTable:t = raw texture_table(@e, c.n[1i64], 99i64);
+                BindlessTextureTable:t = raw texture_table(c.n[1i64], 99i64);
+                drop clear_table(@t, @e);
                 drop put_commands(@o, @e);
                 while (p + 24i64 <= c.to) decreases (c.to - p) {
                     int64:v = raw get64(b, p + 8i64);

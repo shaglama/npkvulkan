@@ -1,0 +1,176 @@
+mod:swapchain_wsi;
+
+// A window of the X server, or a surface of nobody for tests. Its images belong to the window system, which gives one of them away at a time. A size that has changed, a window that nobody sees or that
+// is gone, and a server that takes its time are no errors: they are what comes out of a frame.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../api/driver_link.npk".*;
+use "../bridge/driver_supervisor.npk".*;
+use "../bridge/shm_arena.npk".*;
+use "../bridge/telemetry_fault.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/types_limits.npk".*;
+use "../contracts/wire_opcodes.npk".*;
+use "../encode/cmd_stream.npk".*;
+
+#[derive(Copy)]
+pub struct:WsiSurfaceDesc = { int64:kind; int64:window; int64:width; int64:height; bool:newest; };      // SURFACE_X11 or SURFACE_HEADLESS. `newest`: a frame may be left out when there is a newer one
+
+#[derive(Copy)]
+pub struct:SwapchainState = {
+    int64:handle;
+    bool:newest;
+    int64:width; int64:height;                  // that the window has. 0 when nobody can see it
+    int64:real_width; int64:real_height;        // of the images
+    int64:second_format;                        // that they can be drawn to as well, or 0
+    int64:count;
+    int64[8]:images;
+    int64:taken;                                // the image that is ours now, or -1
+    bool:again;                                 // the images are of another size than the window
+    bool:dead;                                  // there is no such window any more
+    bool:transparent;                           // what is behind the window can be seen through it
+    bool:copied;                                // each frame goes to the X server pixel by pixel
+};
+
+// What a frame gets to draw into. The image fields are only good for Presented.
+#[derive(Copy)]
+pub struct:Acquired = { PresentOutcome:outcome; int64:index; int64:image; };
+func:nothing = Acquired(PresentOutcome:o) pure never fails { pass Acquired{ outcome: o, index: -1i64, image: 0i64 }; };
+
+pub async func:create_surface = SwapchainState(DriverLink->:l, WsiSurfaceDesc:d) {
+    relay (await before_new(l));
+    int64:h = raw link_handle(l, HandleKind.Swapchain);
+    if (h == 0i64) { fail EVkBadUse; }
+    int64:at = raw reply_for(l, 2i64);
+    if (raw begin_cmd(@l.now, OP_CREATE_SURFACE, 4i64)) { drop put(@l.now, h); drop put(@l.now, d.kind); drop put(@l.now, d.window); drop put(@l.now, at); }
+    relay (await send_new(l, h, HandleKind.Swapchain, l.driver.deadlines.call_ms));
+    int64[2]:w = [];
+    discard(raw get_words(@l.driver.bridge, at, w[0i64...2i64]));
+    pass SwapchainState{ handle: h, newest: d.newest, width: d.width, height: d.height, real_width: 0i64, real_height: 0i64, second_format: 0i64, count: 0i64, images: [], taken: -1i64, again: true, dead: false,
+                         transparent: w[0i64] == 1i64, copied: w[1i64] == 1i64 };
+};
+
+// The window has another size now, or is seen by nobody (0 by 0). The images are made again for the next frame.
+pub func:recreate_swapchain_on_resize = NIL(SwapchainState->:s, int64:width, int64:height) never fails {
+    if ((width == s.width) && (height == s.height)) { pass NIL; }
+    s.width = width;
+    s.height = height;
+    s.again = true;
+    pass NIL;
+};
+
+func:forget_images = NIL(DriverLink->:l, SwapchainState->:s) never fails {
+    int64:i = 0i64;
+    while ((i < s.count) && (i < 8i64)) decreases (8i64 - i) { drop link_drop(l, s.images[i], HandleKind.Image); i = i + 1i64; }
+    s.count = 0i64;
+    s.taken = -1i64;
+    pass NIL;
+};
+
+// Images of the size that the window has. Presented when they are there.
+async func:make_images = PresentOutcome(DriverLink->:l, SwapchainState->:s) {
+    relay (await before_new(l));
+    int64[8]:h = [];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { h[i] = raw link_handle(l, HandleKind.Image); i = i + 1i64; }
+    int64:at = raw reply_for(l, 4i64);
+    if (raw begin_cmd(@l.now, OP_MAKE_SWAPCHAIN, 14i64)) {
+        int64[6]:v = [s.handle, s.width, s.height, is (s.newest) : 1i64 : 0i64, 8i64, at];
+        i = 0i64;
+        while (i < 6i64) decreases (6i64 - i) { drop put(@l.now, v[i]); i = i + 1i64; }
+        i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { drop put(@l.now, h[i]); i = i + 1i64; }
+    }
+    Result<CallEnd>:r = await send_now(l, l.driver.deadlines.call_ms);
+    int64:code = -1i64;
+    if (!r.is_error) { code = r.value.code; }
+    if (code != 0i64) {
+        i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { drop link_drop(l, h[i], HandleKind.Image); i = i + 1i64; }
+        if (r.is_error) { fail r.err; }
+        pick (code) {
+            (R_OUT_OF_DATE) { pass PresentOutcome.Skipped; },                  // it has no size
+            (R_TIMEOUT) { pass PresentOutcome.TimedOut; },
+            (*) { s.dead = true; pass PresentOutcome.SurfaceLost; }             // its old images may be gone, too
+        }
+    }
+    int64[4]:w = [];
+    discard(raw get_words(@l.driver.bridge, at, w[0i64...4i64]));
+    if ((w[0i64] < 1i64) || (w[0i64] > 8i64) || (w[1i64] < 1i64) || (w[1i64] > 65535i64) || (w[2i64] < 1i64) || (w[2i64] > 65535i64) || ((w[3i64] != 0i64) && (w[3i64] != FORMAT_B8G8R8A8_SRGB))) { relay nonsense(l); }
+    drop forget_images(l, s);
+    s.count = w[0i64];
+    s.images = h;
+    s.real_width = w[1i64];
+    s.real_height = w[2i64];
+    s.second_format = w[3i64];
+    s.again = false;
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        if (i < s.count) { drop link_track(l, h[i], 1i64); } else { drop link_drop(l, h[i], HandleKind.Image); }
+        i = i + 1i64;
+    }
+    pass PresentOutcome.Presented;
+};
+
+// The next image to draw into, or why there is none. The driver waits for one no longer than its limit. An image that was taken and not shown is given out again.
+pub async func:acquire_next_image_bounded = Acquired(DriverLink->:l, SwapchainState->:s) {
+    if (s.dead) { pass raw nothing(PresentOutcome.SurfaceLost); }
+    if ((s.width <= 0i64) || (s.height <= 0i64)) { pass raw nothing(PresentOutcome.Skipped); }
+    int64:tries = 2i64;
+    while (tries > 0i64) decreases tries {
+        tries = tries - 1i64;
+        if (s.again || (s.count == 0i64)) {
+            PresentOutcome:o = relay (await make_images(l, s));
+            if (o != PresentOutcome.Presented) { pass raw nothing(o); }
+        }
+        if (s.taken < 0i64) {
+            int64:at = raw reply_for(l, 2i64);
+            if (raw begin_cmd(@l.now, OP_ACQUIRE, 3i64)) { drop put(@l.now, s.handle); drop put(@l.now, -1i64); drop put(@l.now, at); }
+            CallEnd:e = relay (await send_now(l, l.driver.deadlines.call_ms));
+            pick (e.code) {
+                (0i64) {
+                    int64[2]:w = [];
+                    discard(raw get_words(@l.driver.bridge, at, w[0i64...2i64]));
+                    if ((w[0i64] < 0i64) || (w[0i64] >= s.count)) { relay nonsense(l); }
+                    s.taken = w[0i64];
+                    // What is in it is nothing, and it is free when the semaphore says so, which all commands wait for
+                    drop link_hand_over(l, s.images[s.taken], STAGE_ALL, LAYOUT_UNDEFINED);
+                },
+                (R_TIMEOUT) { pass raw nothing(PresentOutcome.TimedOut); },
+                (R_OUT_OF_DATE) { s.again = true; },
+                (R_SURFACE_LOST) { s.dead = true; pass raw nothing(PresentOutcome.SurfaceLost); },
+                (*) { drop give_up_driver(@l.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+            }
+        }
+        if (s.taken >= 0i64) { pass Acquired{ outcome: PresentOutcome.Presented, index: s.taken, image: s.images[s.taken] }; }
+    }
+    pass raw nothing(PresentOutcome.OutOfDate);
+};
+
+// What came of a call that shows an image. False for a code that ends the context.
+pub func:outcome_of = PresentOutcome(int64:code) pure never fails {
+    pick (code) {
+        (0i64) { pass PresentOutcome.Presented; }, (R_SUBOPTIMAL) { pass PresentOutcome.Suboptimal; }, (R_OUT_OF_DATE) { pass PresentOutcome.OutOfDate; }, (R_SURFACE_LOST) { pass PresentOutcome.SurfaceLost; },
+        (*) { pass PresentOutcome.TimedOut; }
+    }
+};
+
+// The commands of the frame, and the image that is taken with what they have drawn.
+pub async func:present_bounded = PresentOutcome(DriverLink->:l, SwapchainState->:s, CmdEncoder->:e, int64:value) {
+    if ((s.taken < 0i64) || (s.dead)) { fail EVkBadUse; }
+    CallEnd:r = relay (await vk_call_present(@l.driver, s.handle, s.taken, e, value));
+    if ((r.code > R_SURFACE_LOST) || ((r.code != 0i64) && (r.command < e.commands))) { drop give_up_driver(@l.driver, VkFault.Failed); Error:why = raw error_of(r.code); fail why; }
+    s.taken = -1i64;
+    PresentOutcome:o = raw outcome_of(r.code);
+    pick (o) { (PresentOutcome.Suboptimal, PresentOutcome.OutOfDate) { s.again = true; }, (PresentOutcome.SurfaceLost) { s.dead = true; }, (*) { } }
+    pass o;
+};
+
+// Returns when the driver has given up the window: after that it can be destroyed.
+pub async func:destroy_swapchain_and_surface = NIL(DriverLink->:l, SwapchainState->:s) {
+    drop link_destroy(l, s.handle, HandleKind.Swapchain);
+    drop forget_images(l, s);
+    s.dead = true;
+    CallEnd:e = relay (await send_now(l, l.driver.deadlines.call_ms));
+    if (e.code != 0i64) { drop give_up_driver(@l.driver, VkFault.Failed); fail EVkFailed; }
+    pass NIL;
+};

@@ -150,7 +150,6 @@ pub struct:DeviceCaps = {
     bool:same_device_as_display;
     bool:implicit_sync;
     bool:present_is_copy;
-    bool:transparent_surface;
     bool:headless_surface;
     bool:validation;                            // the layer of Khronos is there and counts mistakes
 };
@@ -160,6 +159,7 @@ pub struct:DeviceCaps = {
 pub struct:VkDeadlines = { int64:handshake_ms; int64:device_ms; int64:pipeline_ms; int64:call_ms; int64:gpu_wait_ms; };
 pub fixed VkDeadlines:DEFAULT_DEADLINES = VkDeadlines{ handshake_ms: 10000i64, device_ms: 10000i64, pipeline_ms: 30000i64, call_ms: 2000i64, gpu_wait_ms: 100i64 };
 
+#[derive(Copy)]
 pub struct:VkLimits = {
     int64:slab_bytes;                           // of one piece of GPU memory
     int64:staging_bytes;                        // that pictures and numbers go through

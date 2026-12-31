@@ -1,0 +1,251 @@
+mod:dmabuf_export;
+
+// Images that somebody else shows: a Wayland compositor, or the kernel on a screen. They are made here and handed out as files (DMA-BUF), with their layout in memory, once for each image; from then on
+// only its number goes back and forth. An image that is with somebody else is never drawn to. What is in the others stays there, so that a frame has to repaint no more than what has changed since.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../api/driver_link.npk".*;
+use "../bridge/driver_supervisor.npk".*;
+use "../bridge/shm_arena.npk".*;
+use "../bridge/telemetry_fault.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/types_limits.npk".*;
+use "../contracts/wire_opcodes.npk".*;
+use "../encode/cmd_stream.npk".*;
+use "./swapchain_wsi.npk".{outcome_of};
+
+pub fixed int64:FOURCC_ARGB8888 = 875713089i64;         // AR24
+pub fixed int64:FOURCC_XRGB8888 = 875713112i64;         // XR24
+pub fixed int64:MOST_CURRENT_IMAGES = 4i64;             // of one size
+
+// --- Whose image is whose, without a driver
+
+#[derive(Copy)]
+pub struct:PoolImage = {
+    bool:there;
+    bool:past;                  // of a size that the pool had before: it goes when it comes back
+    bool:busy;                  // somebody else has it
+    int64:shown;                // the last frame that is in it, or 0
+    int64:handle;
+    DmaBufImage:file;
+};
+
+pub struct:DmaBufSwapPool = {
+    int64:handle;
+    int64:fourcc;
+    int64:modifier_count;
+    int64[64]:modifiers;
+    int64:width; int64:height;
+    int64:frames;               // that it has shown
+    int64:taken;                // the number of the image that is drawn to now, or -1
+    PoolImage[8]:images;
+};
+
+fixed DmaBufImage:NO_FILE = DmaBufImage{ file: -1i64, fourcc: 0i64, modifier: 0i64, width: 0i64, height: 0i64, plane_count: 0i64, offset: [0i64, 0i64, 0i64, 0i64], pitch: [0i64, 0i64, 0i64, 0i64] };
+fixed PoolImage:NO_IMAGE = PoolImage{ there: false, past: false, busy: false, shown: 0i64, handle: 0i64, file: NO_FILE };
+
+// What a frame can have: `at` is the number of an image that nobody has, the one with the newest frame in it; -1 when one has to be made at the number `make`; and both -1 when there are four that are all
+// with somebody else.
+#[derive(Copy)]
+pub struct:PoolChoice = { int64:at; int64:make; };
+pub func:pool_choice = PoolChoice(DmaBufSwapPool->:p) never fails {
+    PoolChoice:c = PoolChoice{ at: -1i64, make: -1i64 };
+    int64:current = 0i64;
+    int64:i = MOST_POOL_IMAGES;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        PoolImage:m = p.images[i];
+        if (!m.there) { c.make = i; }
+        else if (!m.past) {
+            current = current + 1i64;
+            if (!m.busy) { if (c.at < 0i64) { c.at = i; } else if (m.shown > p.images[c.at].shown) { c.at = i; } }
+        }
+    }
+    if ((c.at >= 0i64) || (current >= MOST_CURRENT_IMAGES)) { c.make = -1i64; }
+    pass c;
+};
+
+// How many frames ago what is in it was the newest one: 1 for the last frame, 0 when nothing is in it.
+pub func:pool_age = int64(DmaBufSwapPool->:p, int64:index) never fails {
+    if ((index < 0i64) || (index >= MOST_POOL_IMAGES)) { pass 0i64; }
+    PoolImage:m = p.images[index];
+    pass (is (m.there && (m.shown > 0i64)) : (p.frames + 1i64) - m.shown : 0i64);
+};
+func:is_there = bool(DmaBufSwapPool->:p, int64:index) never fails { if ((index < 0i64) || (index >= MOST_POOL_IMAGES)) { pass false; } pass p.images[index].there; };
+
+// The frame that was drawn is in it now.
+pub func:pool_shown = NIL(DmaBufSwapPool->:p, int64:index) never fails {
+    if (raw is_there(p, index)) { p.frames = p.frames + 1i64; p.images[index].shown = p.frames; }
+    p.taken = -1i64;
+    pass NIL;
+};
+// Somebody else has it from now on. False for a number that is no image.
+pub func:pool_submitted = bool(DmaBufSwapPool->:p, int64:index) never fails {
+    if (!(raw is_there(p, index))) { pass false; }
+    p.images[index].busy = true;
+    pass true;
+};
+#[derive(Copy)]
+pub struct:Returned = { bool:ok; bool:goes; };          // `goes`: it was of an old size, and is to be destroyed
+pub func:pool_returned = Returned(DmaBufSwapPool->:p, int64:index) never fails {
+    if (!(raw is_there(p, index))) { pass Returned{ ok: false, goes: false }; }
+    p.images[index].busy = false;
+    pass Returned{ ok: true, goes: p.images[index].past };
+};
+// All images are of an old size now. The first one that can go at once, or -1: to be called until there is none.
+pub func:pool_retire = int64(DmaBufSwapPool->:p) never fails {
+    int64:i = 0i64;
+    int64:goes = -1i64;
+    while (i < MOST_POOL_IMAGES) decreases (MOST_POOL_IMAGES - i) {
+        if (p.images[i].there) { p.images[i].past = true; if ((!p.images[i].busy) && (goes < 0i64)) { goes = i; } }
+        i = i + 1i64;
+    }
+    p.taken = -1i64;
+    pass goes;
+};
+
+// --- With the driver
+
+// `constraints`: what whoever shows the images can take, the best first. Fails EVkUnsupported when the device can make nothing of it.
+pub async func:pool_create = DmaBufSwapPool(DriverLink->:l, DmaBufConstraints->:constraints, int64:width, int64:height) {
+    int64:n = constraints.modifier_count;
+    if ((n < 1i64) || (n > MOST_MODIFIERS) || ((constraints.fourcc != FOURCC_ARGB8888) && (constraints.fourcc != FOURCC_XRGB8888))) { fail EVkUnsupported; }
+    if (!l.driver.caps.can_export_dmabuf) { fail EVkUnsupported; }
+    relay (await before_new(l));
+    int64:h = raw link_handle(l, HandleKind.Swapchain);
+    if (h == 0i64) { fail EVkBadUse; }
+    int64:at = raw reply_for(l, 1i64);
+    if (raw begin_cmd(@l.now, OP_CREATE_POOL, 3i64 + n)) {
+        drop put(@l.now, h);
+        drop put(@l.now, n);
+        drop put(@l.now, at);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop put(@l.now, constraints.modifiers[i]); i = i + 1i64; }
+    }
+    relay (await send_new(l, h, HandleKind.Swapchain, l.driver.deadlines.call_ms));
+    pass DmaBufSwapPool{ handle: h, fourcc: constraints.fourcc, modifier_count: n, modifiers: constraints.modifiers, width: width, height: height, frames: 0i64, taken: -1i64,
+                         images: [NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE] };
+};
+// None at all.
+pub func:no_pool = DmaBufSwapPool() never fails {
+    pass DmaBufSwapPool{ handle: 0i64, fourcc: 0i64, modifier_count: 0i64, modifiers: [], width: 0i64, height: 0i64, frames: 0i64, taken: -1i64,
+                         images: [NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE, NO_IMAGE] };
+};
+
+// Whether an image can be like that: its planes lie in the file, and the first has room for all rows.
+pub func:is_good_file = bool(DmaBufSwapPool->:p, DmaBufImage:f, int64:bytes) never fails {
+    bool:offered = false;
+    int64:i = 0i64;
+    while ((i < p.modifier_count) && (i < MOST_MODIFIERS)) decreases (MOST_MODIFIERS - i) { offered = (offered || (p.modifiers[i] == f.modifier)); i = i + 1i64; }
+    if ((!offered) || (f.plane_count < 1i64) || (f.plane_count > 4i64) || (f.width < 1i64) || (f.width > 65535i64) || (f.height < 1i64) || (f.height > 65535i64) || (bytes < 1i64)) { pass false; }
+    i = 0i64;
+    while (i < f.plane_count) decreases (f.plane_count - i) {
+        if ((f.offset[i] < 0i64) || (f.offset[i] >= bytes) || (f.pitch[i] < 1i64) || (f.pitch[i] > 4194304i64)) { pass false; }
+        i = i + 1i64;
+    }
+    // Only of pixels in rows it is known what they need
+    if (f.modifier == 0i64) { pass ((f.pitch[0i64] >= 4i64 * f.width) && (f.offset[0i64] + ((f.height - 1i64) * f.pitch[0i64]) + (4i64 * f.width) <= bytes)); }
+    pass true;
+};
+
+fixed int64:SYS_LSEEK = 8i64;
+fixed int64:SEEK_END = 2i64;
+
+async func:make_image = NIL(DriverLink->:l, DmaBufSwapPool->:p, int64:index) {
+    relay (await before_new(l));
+    int64:h = raw link_handle(l, HandleKind.Image);
+    if (h == 0i64) { fail EVkBadUse; }
+    int64:at = raw reply_for(l, 11i64);
+    if (raw begin_cmd(@l.now, OP_POOL_IMAGE, 7i64)) {
+        int64[7]:v = [p.handle, index, h, p.width, p.height, FORMAT_B8G8R8A8_SRGB, at];
+        int64:i = 0i64;
+        while (i < 7i64) decreases (7i64 - i) { drop put(@l.now, v[i]); i = i + 1i64; }
+    }
+    relay (await send_new(l, h, HandleKind.Image, l.driver.deadlines.call_ms));
+    int64[11]:w = [];
+    discard(raw get_words(@l.driver.bridge, at, w[0i64...11i64]));
+    Result<DriverFiles>:r = await recv_driver_fds(@l.driver.bridge, 1i64, raw duration_ns(1000000i64 * l.driver.deadlines.call_ms));
+    if (r.is_error) { drop give_up_driver(@l.driver, VkFault.Nonsense); fail r.err; }
+    DriverFiles:f = r.value;
+    DmaBufImage:m = DmaBufImage{ file: f.file[0i64], fourcc: p.fourcc, modifier: w[0i64], width: p.width, height: p.height, plane_count: w[2i64], offset: [w[3i64], w[4i64], w[5i64], w[6i64]],
+                                 pitch: [w[7i64], w[8i64], w[9i64], w[10i64]] };
+    int64:bytes = sys(SYS_LSEEK, m.file, 0i64, SEEK_END) ?| 0i64;
+    if (!(raw is_good_file(p, m, bytes))) { drop close_files(@f); relay nonsense(l); }
+    p.images[index] = PoolImage{ there: true, past: false, busy: false, shown: 0i64, handle: h, file: m };
+    drop link_track(l, h, 1i64);
+    pass NIL;
+};
+
+// The image goes, and its file is closed here. Whoever shows it has forgotten it before.
+func:destroy_image = NIL(DriverLink->:l, DmaBufSwapPool->:p, int64:index) never fails {
+    PoolImage:m = p.images[index];
+    drop link_destroy(l, m.handle, HandleKind.Image);
+    Result<NIL>:c = close((m.file.file =>! int32) =>! fd);
+    if (c.is_error) { }
+    p.images[index] = NO_IMAGE;
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:PoolFrame = { PresentOutcome:outcome; int64:index; int64:image; int64:age; };
+func:nothing = PoolFrame(PresentOutcome:o) pure never fails { pass PoolFrame{ outcome: o, index: -1i64, image: 0i64, age: 0i64 }; };
+
+// The next image to draw into, and how old what is in it is. The driver waits until it has been read to the end, but no longer than its limit.
+pub async func:pool_acquire = PoolFrame(DriverLink->:l, DmaBufSwapPool->:p) {
+    if ((p.width <= 0i64) || (p.height <= 0i64)) { pass raw nothing(PresentOutcome.Skipped); }
+    if (p.taken < 0i64) {
+        PoolChoice:c = raw pool_choice(p);
+        if ((c.at < 0i64) && (c.make < 0i64)) { pass raw nothing(PresentOutcome.NoFreeImage); }
+        int64:index = c.at;
+        if (index < 0i64) { index = c.make; relay (await make_image(l, p, index)); }
+        int64:at = raw reply_for(l, 2i64);
+        if (raw begin_cmd(@l.now, OP_ACQUIRE, 3i64)) { drop put(@l.now, p.handle); drop put(@l.now, index); drop put(@l.now, at); }
+        CallEnd:e = relay (await send_now(l, l.driver.deadlines.call_ms));
+        if (e.code == R_TIMEOUT) { pass raw nothing(PresentOutcome.TimedOut); }
+        if (e.code != 0i64) { drop give_up_driver(@l.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+        p.taken = index;
+        drop link_hand_over(l, p.images[index].handle, STAGE_ALL, is (p.images[index].shown > 0i64) : LAYOUT_GENERAL : LAYOUT_UNDEFINED);
+    }
+    pass PoolFrame{ outcome: PresentOutcome.Presented, index: p.taken, image: p.images[p.taken].handle, age: raw pool_age(p, p.taken) };
+};
+
+// The commands of the frame. With Presented the image is finished, or the kernel knows when it will be: it can be shown.
+pub async func:pool_present = PresentOutcome(DriverLink->:l, DmaBufSwapPool->:p, CmdEncoder->:e, int64:value) {
+    if (p.taken < 0i64) { fail EVkBadUse; }
+    CallEnd:r = relay (await vk_call_present(@l.driver, p.handle, p.taken, e, value));
+    if ((r.code > R_TIMEOUT) || ((r.code != 0i64) && (r.command < e.commands))) { drop give_up_driver(@l.driver, VkFault.Failed); Error:why = raw error_of(r.code); fail why; }
+    drop pool_shown(p, p.taken);
+    pass (raw outcome_of(r.code));
+};
+
+// The program that shows the image is done with it.
+pub func:pool_released = bool(DriverLink->:l, DmaBufSwapPool->:p, int64:index) never fails {
+    Returned:r = raw pool_returned(p, index);
+    if (r.goes) { drop destroy_image(l, p, index); }
+    pass r.ok;
+};
+pub func:pool_resize = NIL(DriverLink->:l, DmaBufSwapPool->:p, int64:width, int64:height) never fails {
+    if ((width == p.width) && (height == p.height)) { pass NIL; }
+    p.width = width;
+    p.height = height;
+    int64:i = raw pool_retire(p);
+    while (i >= 0i64) unbounded { drop destroy_image(l, p, i); i = raw pool_retire(p); }
+    pass NIL;
+};
+// The file and the layout of an image, from which its buffer is made once. The file stays the pool's.
+pub func:pool_image = DmaBufImage(DmaBufSwapPool->:p, int64:index) never fails { pass (is (raw is_there(p, index)) : p.images[index].file : NO_FILE); };
+
+pub func:pool_destroy = NIL(DriverLink->:l, DmaBufSwapPool->:p) never fails {
+    int64:i = 0i64;
+    while (i < MOST_POOL_IMAGES) decreases (MOST_POOL_IMAGES - i) { if (p.images[i].there) { drop destroy_image(l, p, i); } i = i + 1i64; }
+    drop link_destroy(l, p.handle, HandleKind.Swapchain);
+    pass NIL;
+};
+// After the driver is lost only the files are left.
+pub func:pool_close_files = NIL(DmaBufSwapPool->:p) never fails {
+    int64:i = 0i64;
+    while (i < MOST_POOL_IMAGES) decreases (MOST_POOL_IMAGES - i) {
+        if (p.images[i].there) { Result<NIL>:c = close((p.images[i].file.file =>! int32) =>! fd); if (c.is_error) { } p.images[i] = NO_IMAGE; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};

@@ -69,6 +69,17 @@
 #define NPKVK_OP_READ_TIMES        0x0215  /* how many, reply: the last frame with times that is over, or 0, and these times in ticks */
 #define NPKVK_OP_MEMORY_BARRIER    0x0216  /* stages and accesses before, and after, for all of the memory: for images that were made in the place of others */
 
+/* Windows, and images that others show */
+
+#define NPKVK_OP_CREATE_SURFACE    0x0301  /* handle, what kind (SURFACE_*), the number of the window, reply: whether it can be transparent, whether frames are copied by way of the X server */
+#define NPKVK_OP_MAKE_SWAPCHAIN    0x0302  /* surface, width, height, whether the newest frame is shown rather than each of them, how many handles for images there are; these; reply (before */
+/* them): how many are used, width and height as they came to be, and the second format for views, or 0 */
+#define NPKVK_OP_ACQUIRE           0x0303  /* surface, which image of a pool, or -1 for a window, reply: number of the image, whether the surface wants to be made again */
+#define NPKVK_OP_DAMAGE            0x0304  /* how many rectangles; x, y, width and height of each: what has changed in the frame that is shown with this call */
+#define NPKVK_OP_CREATE_POOL       0x0305  /* handle, how many modifiers, reply; these, the best ones first; reply: how many of them the device can draw to */
+#define NPKVK_OP_POOL_IMAGE        0x0306  /* pool, number, handle of the image, width, height, a second format for views or 0, reply: modifier, bytes, planes, offsets and pitches of four; */
+/* a descriptor comes behind the answer */
+
 /* For tests, in a driver that is built for it */
 #define NPKVK_OP_FAULT             0x04f0  /* what, two numbers: 1 crashes, 2 hangs for so many milliseconds, 3 spoils the ring, 4 puts the second number in the place of word `first` of */
 /* the next reply, 5 has lost its device, 6 gives back the first number */
@@ -106,6 +117,10 @@
 #define NPKVK_PIPE_CULL_BACK       4
 #define NPKVK_PIPE_ROBUST          8  /* reading beyond the end of a buffer gives 0 */
 
+#define NPKVK_SURFACE_X11          1
+#define NPKVK_SURFACE_HEADLESS     2
+#define NPKVK_SURFACE_POOL         3  /* of images that others show */
+
 /* What a call gives back. 0 or more is its own value; less is -(((command + 1) << 8) | code) */
 
 #define NPKVK_R_TIMEOUT            1
@@ -128,7 +143,7 @@
 #define NPKVK_CAPS_TYPES           27
 #define NPKVK_CAPS_TICKS           59
 #define NPKVK_CAPS_FLAGS           61
-#define NPKVK_CAPS_FLAG_COUNT      16
+#define NPKVK_CAPS_FLAG_COUNT      15
 
 /* The most of something in one command */
 #define NPKVK_MOST_PUSH_BYTES      256
@@ -140,5 +155,8 @@
 #define NPKVK_MOST_LEVELS          15
 #define NPKVK_MOST_TIMES           64
 #define NPKVK_TABLE_SAMPLERS       4
+#define NPKVK_MOST_SURFACE_IMAGES  8
+#define NPKVK_MOST_POOL_IMAGES     8  /* four of one size, and as many that somebody still shows in the size before */
+#define NPKVK_MOST_DAMAGE          64
 
 #endif

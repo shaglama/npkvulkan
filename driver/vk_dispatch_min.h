@@ -35,7 +35,7 @@ typedef uint32_t xcb_visualid_t;
     Y(vkGetPhysicalDeviceVideoCapabilitiesKHR) Y(vkGetPhysicalDeviceVideoFormatPropertiesKHR)
 
 #define VK_DEVICE_FUNCTIONS(X, Y) \
-    X(vkDestroyDevice) X(vkGetDeviceQueue2) X(vkDeviceWaitIdle) X(vkQueueSubmit2) \
+    X(vkDestroyDevice) X(vkGetDeviceQueue2) X(vkDeviceWaitIdle) X(vkQueueWaitIdle) X(vkQueueSubmit2) \
     X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkGetSemaphoreCounterValue) X(vkWaitSemaphores) \

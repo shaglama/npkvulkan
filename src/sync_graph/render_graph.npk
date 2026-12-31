@@ -359,15 +359,26 @@ pub func:pooled_at = int64(TransientPool->:l, TransientDesc:d, int64:offset) nev
     }
     pass 0i64;
 };
-pub func:pool_image = NIL(TransientPool->:l, PooledImage:m) never fails { drop list_push(@l.images, m); l.images[l.images.count - 1i64].frame = l.frame; pass NIL; };
-// One that no frame has needed for so long, taken out of the pool, or 0: to be called until there is none.
+// One that has no place in memory yet, which is one below zero, or -1.
+pub func:pooled_waiting = int64(TransientPool->:l, TransientDesc:d) never fails {
+    int64:i = 0i64;
+    while (i < l.images.count) decreases (l.images.count - i) { if ((l.images[i].offset < 0i64) && (raw same_kind(l.images[i].desc, d))) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+pub func:keep_pooled = NIL(TransientPool->:l, PooledImage:m) never fails { drop list_push(@l.images, m); l.images[l.images.count - 1i64].frame = l.frame; pass NIL; };
+// The place in the pool of one that no frame has needed for so long, or -1; and taking one out of the pool.
 pub func:pool_unused = int64(TransientPool->:l, int64:frames) never fails {
     int64:i = 0i64;
-    while (i < l.images.count) decreases (l.images.count - i) {
-        if (l.images[i].frame + frames < l.frame) { int64:h = l.images[i].handle; discard(raw list_swap_remove(@l.images, i)); pass h; }
-        i = i + 1i64;
-    }
-    pass 0i64;
+    while (i < l.images.count) decreases (l.images.count - i) { if (l.images[i].frame + frames < l.frame) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+pub func:pool_forget = NIL(TransientPool->:l, int64:place) never fails {
+    // Not list_swap_remove: after that the compiler takes the pool, and all that it is a part of, for something that points into itself
+    int64:last = l.images.count - 1i64;
+    PooledImage:m = l.images[last];
+    l.images[place] = m;
+    drop list_truncate(@l.images, last);
+    pass NIL;
 };
 
 // --- The commands of the frame

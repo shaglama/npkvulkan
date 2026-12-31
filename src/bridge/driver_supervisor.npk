@@ -51,7 +51,7 @@ func:no_caps = DeviceCaps() never fails {
                      buf_img_granularity: 1i64, non_coherent_atom: 1i64, max_image_side: 4096i64, max_workgroup_invocations: 128i64, min_uniform_align: 256i64, min_storage_align: 256i64,
                      max_bindless_images: 0i64, device_bytes: 0i64, memory_types: 0i64, memory_flags: [], timestamp_bits: 0i64, timestamp_ns_1024: 1024i64, host_image_copy: false, maintenance5: false,
                      dual_src_blend: false, device_fault: false, demote: false, pipeline_robustness: false, sampler_ycbcr: false, can_present_x11: false, can_export_dmabuf: false, same_device_as_display: false,
-                     implicit_sync: false, present_is_copy: false, transparent_surface: false, headless_surface: false, validation: false };
+                     implicit_sync: false, present_is_copy: false, headless_surface: false, validation: false };
 };
 
 // Every number has to be one that Vulkan allows, for a version that was asked for.
@@ -106,7 +106,7 @@ pub func:read_caps = CapsRead(fixed int64[]:w, int64:most_version) never fails {
     c.timestamp_bits = w[CAPS_TICKS];
     c.timestamp_ns_1024 = w[CAPS_TICKS + 1i64];
     good = (good && visible && near && ((c.timestamp_bits == 0i64) || (raw in_range(c.timestamp_bits, 36i64, 64i64))) && (raw in_range(c.timestamp_ns_1024, 0i64, 1099511627776i64)));
-    bool[16]:can = [];
+    bool[15]:can = [];
     i = 0i64;
     while (i < CAPS_FLAG_COUNT) decreases (CAPS_FLAG_COUNT - i) {
         good = (good && (raw in_range(w[CAPS_FLAGS + i], 0i64, 1i64)));
@@ -126,9 +126,8 @@ pub func:read_caps = CapsRead(fixed int64[]:w, int64:most_version) never fails {
     c.same_device_as_display = can[10i64];
     c.implicit_sync = can[11i64];
     c.present_is_copy = can[12i64];
-    c.transparent_surface = can[13i64];
-    c.headless_surface = can[14i64];
-    c.validation = can[15i64];
+    c.headless_surface = can[13i64];
+    c.validation = can[14i64];
     pass CapsRead{ good: good, caps: move(c) };
 };
 

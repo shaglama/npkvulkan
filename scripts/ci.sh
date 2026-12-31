@@ -57,6 +57,9 @@ step "WP-09, WP-10, WP-20 uploads and the table of images (AT-VK-10, 18)" python
 step "WP-16, WP-17 frames as graphs of passes (AT-VK-14, 15)" python3 -B tests/wp16_graph.py
 step "WP-19 pipelines and the file with what is compiled (AT-VK-17)" python3 -B tests/wp19_pipelines.py
 step "WP-04, WP-05 the driver on lavapipe, under the validation layer (AT-VK-02, 04 to 06)" python3 -B tests/wp05_driver.py
+step "WP-33 windows and images for others, the driver's side (AT-VK-19 to 21)" python3 -B tests/wp33_windows.py
+step "WP-22 whose image of a pool is whose (AT-VK-21)" python3 -B tests/wp22_pool.py
+step "WP-21 to 25 all of it: a scene, uploads, windows, and lost drivers (AT-VK-05, 16, 18 to 24)" python3 -B tests/wp23_context.py
 step "WP-06, WP-07, WP-28 the driver from Nitpick's side, and its failures (AT-VK-02, 05, 07, 24)" python3 -B tests/wp06_bridge.py
 
 echo "[ci] $ran of $count steps passed (part $part/$parts)$( (( has_nikos )) || echo ', without the proofs')"

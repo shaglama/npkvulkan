@@ -153,21 +153,22 @@ static void settle(int64_t done) {
             break;
         case GONE:
             t->leaving = false;
-            if (t->owner) drv.things[t->owner - 1].users++;
+            if (t->state != FREE && t->owner) drv.things[t->owner - 1].users++;
             break;
         }
     }
     for (size_t i = 0; i < planned_count; i++) {
         struct thing *t = &drv.things[plan[i].place];
         if (plan[i].at >= done) continue;
-        if (plan[i].change == MADE) {
+        /* Those that are free already were not needed, or went with something else */
+        if (plan[i].change == MADE && t->state == PLANNED) {
             t->state = LIVE;
             drv.live++;
         } else if (plan[i].change == GONE) {
+            if (t->state != FREE) drv.live--;
             t->state = FREE;
             t->leaving = false;
             t->owner = 0;
-            drv.live--;
         }
     }
     planned_count = 0;
@@ -300,9 +301,10 @@ static bool next_command(const int64_t *words, int64_t count, int64_t *begins, c
     return true;
 }
 
-/* All commands of a call, looked at first: a call that is refused has changed nothing. `result` is what it gives back.
- * False for a refusal. */
-static bool run_batch(const int64_t *words, int64_t count, uint64_t value, int64_t *result) {
+/* All commands of a call, looked at first: a call that is refused has changed nothing. `to`, if it isn't NULL, is what
+ * the frame is shown on when they are done. `result` is what the call gives back. False for a refusal. */
+static bool run_batch(const int64_t *words, int64_t count, uint64_t value, struct surface *to, uint32_t index,
+                      int64_t *result) {
     uint64_t began = now_ns();
     int64_t commands = 0;
     bool frame = value != 0;
@@ -324,6 +326,7 @@ static bool run_batch(const int64_t *words, int64_t count, uint64_t value, int64
             if (good && !frame && drv.op != NPKVK_OP_STAGE && drv.op != NPKVK_OP_READ_TIMES)
                 good = refuse("a frame needs a value of the timeline");
             break;
+        case 3: good = check_surface_command(f, n); break;
 #ifdef NPKVK_FAULT_INJECT
         case 4: good = n == 3 || refuse("no fault"); break;
 #endif
@@ -343,6 +346,7 @@ static bool run_batch(const int64_t *words, int64_t count, uint64_t value, int64
 
     drv.at = 0;
     int code = frame ? begin_frame_commands() : 0;
+    if (!code && to) take_image(to, index);
     int64_t done = 0;
     for (int64_t begins = 0; !code && begins < count; done += !code) {
         drv.at = done;
@@ -353,6 +357,7 @@ static bool run_batch(const int64_t *words, int64_t count, uint64_t value, int64
         switch (drv.op >> 8) {
         case 1: code = do_thing_command(f, n); break;
         case 2: code = do_frame_command(f, n); break;
+        case 3: code = do_surface_command(f, n); break;
 #ifdef NPKVK_FAULT_INJECT
         case 4: code = do_fault(f); break;
 #endif
@@ -362,7 +367,13 @@ static bool run_batch(const int64_t *words, int64_t count, uint64_t value, int64
     if (!code && frame) {
         drv.at = commands;
         drv.op = 0;
-        code = submit_frame_commands(value, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        VkSemaphore none[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE}, *two = none;
+        if (to) {
+            give_image(to, index);
+            two = frame_semaphores(to, index);
+        }
+        code = submit_frame_commands(value, two[0], two[1]);
+        if (!code && to) code = show(to, index, value);
     }
     *result = code ? returned(drv.at, code) : (int64_t)completed();
     drv.batch_ns = now_ns() - began;
@@ -383,6 +394,7 @@ static bool handle_request(const npkdrv *d, const npkdrv_desc *r, int64_t *resul
     drv.refused = false;
     drv.at = 0;
     drv.op = 0;
+    drv.file_count = 0;
     if (r->kernel_id >= 4) return refuse("no such call");
     uint64_t slots = SLOTS[r->kernel_id], begins = r->arg_off - d->bulk_offset;
     if (r->arg_off < d->bulk_offset || begins > NPKVK_CMD_AREA_BYTES || r->arg_len > NPKVK_CMD_AREA_BYTES - begins ||
@@ -415,11 +427,15 @@ static bool handle_request(const npkdrv *d, const npkdrv_desc *r, int64_t *resul
         *result = code ? returned(0, code) : (int64_t)completed();
         return true;
     }
-    if (r->kernel_id == 3) return refuse("no window system");
-    if (!slice(a, 8 * slots, r->arg_len, &bytes, &length)) return false;
+    const bool shown = r->kernel_id == 3;
+    if (!slice(shown ? a + 2 : a, 8 * slots, r->arg_len, &bytes, &length)) return false;
     if (length % 8 || (uintptr_t)bytes % 8) return refuse("commands are of whole words");
-    if (a[2] < 0) return refuse("no such value of the timeline");
-    return run_batch((const int64_t *)(const void *)bytes, (int64_t)(length / 8), (uint64_t)a[2], result);
+    const int64_t value = shown ? a[4] : a[2];
+    if (value < (shown ? 1 : 0)) return refuse("no such value of the timeline");
+    struct surface *to = shown ? surface_for(a[0], a[1]) : NULL;
+    if (shown && !to) return false;
+    return run_batch((const int64_t *)(const void *)bytes, (int64_t)(length / 8), (uint64_t)value, to,
+                     shown ? (uint32_t)a[1] : 0, result);
 }
 
 int main(void) {
@@ -451,6 +467,8 @@ int main(void) {
             memcpy(d->shm + r.resp_off, &result, 8);
         }
         if (npkdrv_complete(r.seq, good ? 0 : 1)) break;
+        for (int i = 0; good && i < drv.file_count; i++)
+            if (send_descriptor(drv.files_after[i])) return 3;
     }
     close_device();
     free(plan);

@@ -338,6 +338,8 @@ int begin_frame_commands(void) {
     return code;
 }
 
+VkCommandBuffer frame_commands(void) { return now.slot->buffer; }
+
 int submit_frame_commands(uint64_t value, VkSemaphore wait, VkSemaphore signal) {
     struct command_slot *s = now.slot;
     VkResult r = vk.vkEndCommandBuffer(s->buffer);

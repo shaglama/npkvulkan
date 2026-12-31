@@ -188,7 +188,7 @@ for api in VULKAN_1_4, VULKAN_1_3:
     s = Scene(api)
     d = s.d
     caps = d.caps
-    assert caps[0] == W["CAPS_MAGIC"] and caps[1] == api and caps[W["CAPS_FLAGS"]] == 1 and caps[W["CAPS_FLAGS"] + 15] == 1, caps
+    assert caps[0] == W["CAPS_MAGIC"] and caps[1] == api and caps[W["CAPS_FLAGS"]] == 1 and caps[W["CAPS_FLAGS"] + 14] == 1, caps
     assert 128 <= caps[W["CAPS_NUMBERS"]] <= 256 and caps[W["CAPS_NUMBERS"] + 7] == 4096
     frame, things = draw(s)
     d.good(*frame, frame=True)

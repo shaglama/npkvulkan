@@ -20,10 +20,14 @@ pub struct:BindlessTextureTable = {
     int64:oldest;
 };
 
-// All places show `nothing` at first, for which a command goes to `e`.
-pub func:texture_table = BindlessTextureTable(CmdEncoder->:e, int64:room, int64:nothing) never fails {
-    if (raw begin_cmd(e, OP_TABLE_IMAGE, 3i64)) { drop put(e, 0i64); drop put(e, nothing); drop put(e, room); }
+pub func:texture_table = BindlessTextureTable(int64:room, int64:nothing) never fails {
     pass BindlessTextureTable{ room: room, nothing: nothing, places: raw list_init::<TablePlace>(64i64), free: -1i32, leaving: raw list_init::<Leaving>(16i64), oldest: 0i64 };
+};
+
+// All places show `nothing` at first.
+pub func:clear_table = NIL(BindlessTextureTable->:t, CmdEncoder->:e) never fails {
+    if (raw begin_cmd(e, OP_TABLE_IMAGE, 3i64)) { drop put(e, 0i64); drop put(e, t.nothing); drop put(e, t.room); }
+    pass NIL;
 };
 
 func:show = NIL(CmdEncoder->:e, int64:place, int64:image) never fails {

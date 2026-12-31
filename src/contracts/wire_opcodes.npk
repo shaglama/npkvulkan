@@ -66,6 +66,17 @@ pub fixed int64:OP_TIMESTAMP = 532i64;                  // number of the time
 pub fixed int64:OP_READ_TIMES = 533i64;                 // how many, reply: the last frame with times that is over, or 0, and these times in ticks
 pub fixed int64:OP_MEMORY_BARRIER = 534i64;             // stages and accesses before, and after, for all of the memory: for images that were made in the place of others
 
+// --- Windows, and images that others show
+
+pub fixed int64:OP_CREATE_SURFACE = 769i64;             // handle, what kind (SURFACE_*), the number of the window, reply: whether it can be transparent, whether frames are copied by way of the X server
+pub fixed int64:OP_MAKE_SWAPCHAIN = 770i64;             // surface, width, height, whether the newest frame is shown rather than each of them, how many handles for images there are; these; reply (before
+                                                        // them): how many are used, width and height as they came to be, and the second format for views, or 0
+pub fixed int64:OP_ACQUIRE = 771i64;                    // surface, which image of a pool, or -1 for a window, reply: number of the image, whether the surface wants to be made again
+pub fixed int64:OP_DAMAGE = 772i64;                     // how many rectangles; x, y, width and height of each: what has changed in the frame that is shown with this call
+pub fixed int64:OP_CREATE_POOL = 773i64;                // handle, how many modifiers, reply; these, the best ones first; reply: how many of them the device can draw to
+pub fixed int64:OP_POOL_IMAGE = 774i64;                 // pool, number, handle of the image, width, height, a second format for views or 0, reply: modifier, bytes, planes, offsets and pitches of four;
+                                                        // a descriptor comes behind the answer
+
 // --- For tests, in a driver that is built for it
 pub fixed int64:OP_FAULT = 1264i64;                     // what, two numbers: 1 crashes, 2 hangs for so many milliseconds, 3 spoils the ring, 4 puts the second number in the place of word `first` of
                                                         // the next reply, 5 has lost its device, 6 gives back the first number
@@ -103,6 +114,10 @@ pub fixed int64:PIPE_DEPTH_WRITE = 2i64;
 pub fixed int64:PIPE_CULL_BACK = 4i64;
 pub fixed int64:PIPE_ROBUST = 8i64;                     // reading beyond the end of a buffer gives 0
 
+pub fixed int64:SURFACE_X11 = 1i64;
+pub fixed int64:SURFACE_HEADLESS = 2i64;
+pub fixed int64:SURFACE_POOL = 3i64;                    // of images that others show
+
 // --- What a call gives back. 0 or more is its own value; less is -(((command + 1) << 8) | code)
 
 pub fixed int64:R_TIMEOUT = 1i64;
@@ -125,7 +140,7 @@ pub fixed int64:CAPS_NUMBERS = 17i64;
 pub fixed int64:CAPS_TYPES = 27i64;
 pub fixed int64:CAPS_TICKS = 59i64;
 pub fixed int64:CAPS_FLAGS = 61i64;
-pub fixed int64:CAPS_FLAG_COUNT = 16i64;
+pub fixed int64:CAPS_FLAG_COUNT = 15i64;
 
 // --- The most of something in one command
 pub fixed int64:MOST_PUSH_BYTES = 256i64;
@@ -137,3 +152,6 @@ pub fixed int64:MOST_ATTRIBUTES = 16i64;
 pub fixed int64:MOST_LEVELS = 15i64;
 pub fixed int64:MOST_TIMES = 64i64;
 pub fixed int64:TABLE_SAMPLERS = 4i64;
+pub fixed int64:MOST_SURFACE_IMAGES = 8i64;
+pub fixed int64:MOST_POOL_IMAGES = 8i64;                // four of one size, and as many that somebody still shows in the size before
+pub fixed int64:MOST_DAMAGE = 64i64;

@@ -56,7 +56,7 @@ func:finish = NIL(World->:w, Out->:o) never fails {
                     GpuHandle:n = raw new_handle(@w.handles, HandleKind.Image);
                     h = raw pack_handle(n.slot, n.gen);
                     drop track(@w.states, n.slot, n.gen, 1i64);
-                    drop pool_image(@w.pool, PooledImage{ desc: t.desc, bytes: t.bytes, align: t.align, type_bits: 1i64, offset: t.offset, handle: h, frame: 0i64 });
+                    drop keep_pooled(@w.pool, PooledImage{ desc: t.desc, bytes: t.bytes, align: t.align, type_bits: 1i64, offset: t.offset, handle: h, frame: 0i64 });
                     w.made = w.made + 1i64;
                 }
                 w.g.transients[i].handle = h;
@@ -124,7 +124,12 @@ func:step = NIL(World->:w, Out->:o, int64:what, fixed int64[]:f) never fails {
         },
         (12i64) { drop cmd_bind_pipeline(@w.g.commands, f[0i64]); },
         (13i64) { drop graph_copy_image(@w.g, f[0i64], 0i64, 0i64, f[1i64], ImagePart{ level: 0i64, x: 0i64, y: 0i64, width: 8i64, height: 8i64 }); },
-        (*) { int64:gone = 0i64; while ((raw pool_unused(@w.pool, f[0i64])) != 0i64) unbounded { gone = gone + 1i64; } drop put64(o, gone); }
+        (*) {
+            int64:gone = 0i64;
+            int64:i = raw pool_unused(@w.pool, f[0i64]);
+            while (i >= 0i64) unbounded { drop pool_forget(@w.pool, i); gone = gone + 1i64; i = raw pool_unused(@w.pool, f[0i64]); }
+            drop put64(o, gone);
+        }
     }
     pass NIL;
 };

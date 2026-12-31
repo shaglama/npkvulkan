@@ -1,0 +1,788 @@
+mod:wp23_context;
+
+// A program that draws with the library, as a renderer would. What it does is said by its second argument.
+use "../../nitpick/lib/nbridge.npk".*;
+use "../src/api/driver_link.npk".*;
+use "../src/api/vulkan_ctx.npk".*;
+use "../src/bridge/driver_supervisor.npk".*;
+use "../src/bridge/telemetry_fault.npk".*;
+use "../src/contracts/handles.npk".*;
+use "../src/contracts/types_limits.npk".*;
+use "../src/contracts/wire_opcodes.npk".*;
+use "../src/encode/cmd_stream.npk".*;
+use "../src/encode/descriptor_table.npk".*;
+use "../src/encode/pipeline_cache.npk".*;
+use "../src/sync_graph/render_graph.npk".*;
+use "../src/wsi/dmabuf_export.npk".*;
+use "../src/wsi/swapchain_wsi.npk".*;
+use "./batch.npk".{write_full, STDOUT, STDERR};
+use "./fixtures_spv.npk".*;
+use "./words.npk".*;
+
+error:Wrong;
+
+func:say = NIL(string:s) never fails { discard(raw write_full(STDOUT, string_bytes(s))); discard(raw write_full(STDOUT, string_bytes("\n"))); pass NIL; };
+func:name_of = string(Error:e) never fails {
+    pick (e) {
+        (EDriverSpawn) { pass "EDriverSpawn"; }, (EDriverFault) { pass "EDriverFault"; }, (EDriverDeadline) { pass "EDriverDeadline"; }, (EDriverProtocol) { pass "EDriverProtocol"; },
+        (EDriverError) { pass "EDriverError"; }, (EBridgePoisoned) { pass "EBridgePoisoned"; }, (EVkUnsupported) { pass "EVkUnsupported"; }, (EVkDeviceLost) { pass "EVkDeviceLost"; },
+        (EVkOutOfMemory) { pass "EVkOutOfMemory"; }, (EVkFailed) { pass "EVkFailed"; }, (EVkContextLost) { pass "EVkContextLost"; }, (EVkBadUse) { pass "EVkBadUse"; }, (EVkBadPipeline) { pass "EVkBadPipeline"; },
+        (Wrong) { pass "Wrong"; }, (*) { pass "another"; }
+    }
+};
+func:outcome_name = string(PresentOutcome:o) never fails {
+    pick (o) {
+        (PresentOutcome.Presented) { pass "Presented"; }, (PresentOutcome.Suboptimal) { pass "Suboptimal"; }, (PresentOutcome.OutOfDate) { pass "OutOfDate"; }, (PresentOutcome.SurfaceLost) { pass "SurfaceLost"; },
+        (PresentOutcome.TimedOut) { pass "TimedOut"; }, (PresentOutcome.NoFreeImage) { pass "NoFreeImage"; }, (PresentOutcome.Skipped) { pass "Skipped"; }
+    }
+};
+
+// --- What it draws with
+
+struct:Brushes = {
+    VkLayoutId:layout; VkLayoutId:pushed;
+    VkPipelineId:solid; VkPipelineId:over; VkPipelineId:image; VkPipelineId:two; VkPipelineId:layer; VkPipelineId:flat;
+    VkPipelineId:sums; VkLayoutId:sums_layout;
+};
+
+async func:brush = VkPipelineId(VulkanContext->:c, VkLayoutId:layout, int64:fragment, int64:color, int64:blend, int64:depth, int64:flags) {
+    GraphicsPipelineDesc:d = raw quad_pipeline(raw layout_handle(layout), raw quad_vertex(), raw fixture(fragment), color, blend);
+    d.depth = depth;
+    if (depth != 0i64) { d.compare = COMPARE_GREATER_EQUAL; }
+    d.flags = d.flags | flags;
+    pass (relay (await vk_create_pipeline(c, @d)));
+};
+async func:make_brushes = Brushes(VulkanContext->:c) {
+    LayoutDesc:a = raw layout_desc(8i64, IN_VERTEX, true);
+    discard(raw add_binding(@a, 0i64, TYPE_STORAGE, IN_VERTEX));
+    VkLayoutId:layout = relay (await vk_create_layout(c, @a));
+    LayoutDesc:b = raw layout_desc(8i64, IN_VERTEX, false);
+    discard(raw add_binding(@b, 0i64, TYPE_STORAGE, IN_VERTEX));
+    discard(raw add_binding(@b, 1i64, TYPE_IMAGE_AND_SAMPLER, IN_FRAGMENT));
+    VkLayoutId:pushed = relay (await vk_create_layout(c, @b));
+    LayoutDesc:s = raw layout_desc(0i64, 0i64, false);
+    discard(raw add_binding(@s, 0i64, TYPE_STORAGE, IN_COMPUTE));
+    discard(raw add_binding(@s, 1i64, TYPE_STORAGE, IN_COMPUTE));
+    VkLayoutId:sums_layout = relay (await vk_create_layout(c, @s));
+    int64:u = FORMAT_B8G8R8A8_UNORM;
+    int64:z = FORMAT_D32_SFLOAT;
+    VkPipelineId:solid = relay (await brush(c, layout, 1i64, u, BLEND_NONE, z, PIPE_DEPTH_WRITE));
+    VkPipelineId:over = relay (await brush(c, layout, 1i64, u, BLEND_OVER, z, 0i64));
+    VkPipelineId:image = relay (await brush(c, layout, 2i64, u, BLEND_OVER, z, 0i64));
+    VkPipelineId:two = relay (await brush(c, layout, 3i64, FORMAT_B8G8R8A8_SRGB, BLEND_TWO_COLORS, z, 0i64));
+    VkPipelineId:layer = relay (await brush(c, pushed, 5i64, u, BLEND_OVER, 0i64, 0i64));
+    VkPipelineId:flat = relay (await brush(c, layout, 1i64, u, BLEND_OVER, 0i64, 0i64));
+    ComputePipelineDesc:q = ComputePipelineDesc{ layout: raw layout_handle(sums_layout), shader: raw sum_compute() };
+    VkPipelineId:sums = relay (await vk_create_compute_pipeline(c, @q));
+    pass Brushes{ layout: layout, pushed: pushed, solid: solid, over: over, image: image, two: two, layer: layer, flat: flat, sums: sums, sums_layout: sums_layout };
+};
+
+// Records of quads. Numbers in floating point are given as 1024th parts, and made here.
+struct:Quads = { List<uint8>:bytes; int64:count; };
+func:quads = Quads() never fails { pass Quads{ bytes: raw list_init::<uint8>(4096i64), count: 0i64 }; };
+func:put_word = NIL(Quads->:q, uint32:w) never fails { int64:i = 0i64; while (i < 4i64) decreases (4i64 - i) { drop list_push(@q.bytes, ((w >> ((8i64 * i) =>! uint32)) & 255u32) =>! uint8); i = i + 1i64; } pass NIL; };
+// v / 1024 as the bits of a number of 32 bits
+func:bits_of = uint32(int64:v) pure never fails {
+    if (v == 0i64) { pass 0u32; }
+    int64:m = is (v < 0i64) : 0i64 - v : v;
+    int64:e = 0i64;
+    while ((m >> e) > 1i64) decreases (62i64 - e) { e = e + 1i64; }
+    int64:f = is (e > 23i64) : (m >> (e - 23i64)) : (m << (23i64 - e));
+    pass (((is (v < 0i64) : 2147483648i64 : 0i64) | ((e + 117i64) << 23i64) | (f & 8388607i64)) =>! uint32);
+};
+func:quad = NIL(Quads->:q, int64:x, int64:y, int64:w, int64:h, int64:z, int64[4]:color, int64:image, int64:sampler) never fails {
+    int64[9]:v = [1024i64 * x, 1024i64 * y, 1024i64 * w, 1024i64 * h, z, color[0i64], color[1i64], color[2i64], color[3i64]];
+    int64:i = 0i64;
+    while (i < 9i64) decreases (9i64 - i) { drop put_word(q, raw bits_of(v[i])); i = i + 1i64; }
+    drop put_word(q, image =>! uint32);
+    drop put_word(q, sampler =>! uint32);
+    q.count = q.count + 1i64;
+    pass NIL;
+};
+
+func:push_size = NIL(VulkanContext->:c, int64:width, int64:height) never fails {
+    uint8[8]:b = [];
+    uint32[2]:v = [raw bits_of(1024i64 * width), raw bits_of(1024i64 * height)];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { b[i] = ((v[i >> 2i64] >> ((8i64 * (i & 3i64)) =>! uint32)) & 255u32) =>! uint8; i = i + 1i64; }
+    drop cmd_push_constants(@c.graph.commands, 0i64, b[0i64...8i64]);
+    pass NIL;
+};
+// Quads [first...first + count] of records that have been staged.
+func:draw_quads = NIL(VulkanContext->:c, VkPipelineId:p, Staged:s, int64:first, int64:count, int64:width, int64:height) never fails {
+    drop cmd_bind_pipeline(@c.graph.commands, raw pipeline_handle(p));
+    drop push_size(c, width, height);
+    PushedDescriptor[1]:d = [PushedDescriptor{ binding: 0i64, type: TYPE_STORAGE, thing: s.buffer_handle, offset: s.offset, bytes: s.bytes, sampler: 0i64 }];
+    drop graph_push_descriptors(@c.graph, d[0i64...1i64]);
+    drop cmd_draw(@c.graph.commands, 4i64, count, 0i64, first);
+    pass NIL;
+};
+// The same, with an image that is pushed.
+func:draw_layer = NIL(VulkanContext->:c, VkPipelineId:p, Staged:s, int64:first, int64:image, int64:sampler, int64:width, int64:height) never fails {
+    drop cmd_bind_pipeline(@c.graph.commands, raw pipeline_handle(p));
+    drop push_size(c, width, height);
+    PushedDescriptor[2]:d = [PushedDescriptor{ binding: 0i64, type: TYPE_STORAGE, thing: s.buffer_handle, offset: s.offset, bytes: s.bytes, sampler: 0i64 },
+                             PushedDescriptor{ binding: 1i64, type: TYPE_IMAGE_AND_SAMPLER, thing: image, offset: 0i64, bytes: 0i64, sampler: c.samplers[sampler] }];
+    drop graph_push_descriptors(@c.graph, d[0i64...2i64]);
+    drop cmd_draw(@c.graph.commands, 4i64, 1i64, 0i64, first);
+    pass NIL;
+};
+func:clear_to = ColorTarget(int64:image, uint32:r, uint32:g, uint32:b, uint32:a) pure never fails { pass ColorTarget{ image: image, what: RENDER_CLEAR, clear: [r, g, b, a] }; };
+func:kept = ColorTarget(int64:image, int64:what) pure never fails { pass ColorTarget{ image: image, what: what, clear: [] }; };
+
+fixed int64[4]:WHITE = [1024i64, 1024i64, 1024i64, 1024i64];
+
+// --- The scene that tests/wp23_context.py knows a formula for
+
+pub fixed int64:WIDTH = 1280i64;
+pub fixed int64:HEIGHT = 720i64;
+
+struct:Scene = { VkImageId:picture; int64:place; Brushes:b; };
+func:pattern = buffer(int64:seed) never fails {
+    buffer:p = buffer_new(16384i64);
+    int64:i = 0i64;
+    while (i < 4096i64) decreases (4096i64 - i) {
+        int64:x = i & 63i64;
+        int64:y = i >> 6i64;
+        p[4i64 * i] = ((4i64 * x) & 255i64) =>! uint8;
+        p[(4i64 * i) + 1i64] = ((4i64 * y) & 255i64) =>! uint8;
+        p[(4i64 * i) + 2i64] = ((((x >> 3i64) ^ (y >> 3i64)) & 1i64) * 200i64) =>! uint8;
+        p[(4i64 * i) + 3i64] = 255u8;
+        i = i + 1i64;
+    }
+    p[0i64] = (seed & 255i64) =>! uint8;
+    pass p;
+};
+async func:make_scene = Scene(VulkanContext->:c) {
+    Brushes:b = relay (await make_brushes(c));
+    VkImageId:m = relay (await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 64i64, height: 64i64, levels: 1i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO | IMAGE_COPY_FROM }));
+    buffer:p = raw pattern(0i64);
+    relay (await vk_upload_image_region(c, m, 0i64, 0i64, 0i64, 64i64, 64i64, p[0i64...16384i64], 256i64));
+    int64:place = relay vk_image_place(c, m);
+    pass Scene{ picture: m, place: place, b: move(b) };
+};
+
+// 300 opaque quads from front to back, 40 that let half of what is behind through, a picture at four sizes, gradients that are blended in linear light, and a layer that is drawn by itself and put on top.
+async func:draw_scene = NIL(VulkanContext->:c, Scene->:s, FrameTarget:t, int64:moved) {
+    Quads:q = raw quads();
+    int64:i = 0i64;
+    while (i < 300i64) decreases (300i64 - i) {
+        int64[4]:color = [((i * 37i64) % 256i64) * 4i64, ((i * 91i64) % 256i64) * 4i64, ((i * 53i64) % 256i64) * 4i64, 1024i64];
+        drop quad(@q, ((i * 131i64) % 1200i64) + moved, (i * 67i64) % 680i64, 30i64 + (i % 50i64), 20i64 + (i % 37i64), 1000i64 - i, color, 0i64, 0i64);
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 40i64) decreases (40i64 - i) {
+        int64[4]:color = [(i & 1i64) * 512i64, ((i >> 1i64) & 1i64) * 512i64, ((i >> 2i64) & 1i64) * 512i64, 512i64];
+        drop quad(@q, (i * 29i64) % 1100i64, (i * 97i64) % 600i64, 100i64, 60i64, 1010i64, color, 0i64, 0i64);
+        i = i + 1i64;
+    }
+    drop quad(@q, 100i64, 500i64, 64i64, 64i64, 1015i64, WHITE, s.place, SAMPLER_NEAREST);
+    drop quad(@q, 200i64, 500i64, 192i64, 192i64, 1015i64, WHITE, s.place, SAMPLER_NEAREST);
+    drop quad(@q, 420i64, 500i64, 256i64, 192i64, 1015i64, WHITE, s.place, SAMPLER_LINEAR);
+    drop quad(@q, 700i64, 500i64, 32i64, 32i64, 1015i64, WHITE, s.place, SAMPLER_NEAREST);
+    i = 0i64;
+    while (i < 3i64) decreases (3i64 - i) {
+        int64[4]:color = [is (i == 0i64) : 1024i64 : 0i64, is (i == 1i64) : 1024i64 : 0i64, is (i == 2i64) : 1024i64 : 0i64, 1024i64];
+        drop quad(@q, 800i64, 480i64 + (50i64 * i), 256i64, 40i64, 1020i64, color, 0i64, 0i64);
+        i = i + 1i64;
+    }
+    // Of the layer: two quads in it, and the layer itself
+    int64[4]:red = [512i64, 0i64, 0i64, 512i64];
+    int64[4]:green = [0i64, 1024i64, 0i64, 1024i64];
+    int64[4]:half = [512i64, 512i64, 512i64, 512i64];
+    drop quad(@q, 0i64, 0i64, 128i64, 64i64, 0i64, red, 0i64, 0i64);
+    drop quad(@q, 32i64, 16i64, 64i64, 32i64, 0i64, green, 0i64, 0i64);
+    drop quad(@q, 1100i64, 600i64, 128i64, 64i64, 0i64, half, 0i64, 0i64);
+    Staged:r = relay (await vk_stage(c, q.bytes[0i64...q.bytes.count], 64i64));
+    RenderGraph->:g = @c.graph;
+    int64:depth = raw transient_image(g, TransientDesc{ format: FORMAT_D32_SFLOAT, second_format: 0i64, width: t.width, height: t.height, usage: IMAGE_DEPTH });
+    int64:layer = raw transient_image(g, TransientDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 128i64, height: 64i64, usage: IMAGE_COLOR | IMAGE_SAMPLED });
+    int64:unseen = raw transient_image(g, TransientDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 512i64, height: 512i64, usage: IMAGE_COLOR | IMAGE_SAMPLED });
+    ColorTarget[1]:a = [raw clear_to(layer, 0u32, 0u32, 0u32, 0u32)];
+    drop add_graphics_pass(g, 0i64, 0i64, 128i64, 64i64, a[0i64...1i64], NO_DEPTH, true);
+    drop cmd_viewport(@g.commands, 0i64, 0i64, 128i64, 64i64, 0i64, 0i64, 128i64, 64i64);
+    drop draw_quads(c, s.b.flat, r, 347i64, 2i64, 128i64, 64i64);
+    drop end_pass(g);
+    a[0i64] = raw clear_to(unseen, 0u32, 0u32, 0u32, 0u32);
+    drop add_graphics_pass(g, 0i64, 0i64, 512i64, 512i64, a[0i64...1i64], NO_DEPTH, true);
+    drop end_pass(g);
+    a[0i64] = raw clear_to(t.image, 1040187392u32, 1048576000u32, 1056964608u32, 1065353216u32);        // 0.125, 0.25, 0.5, 1
+    drop add_graphics_pass(g, 0i64, 0i64, t.width, t.height, a[0i64...1i64], DepthTarget{ image: depth, what: RENDER_CLEAR, clear: 0u32 }, true);
+    drop pass_samples(g, raw image_handle(s.picture), STAGE_FRAGMENT);
+    drop cmd_viewport(@g.commands, 0i64, 0i64, t.width, t.height, 0i64, 0i64, t.width, t.height);
+    drop draw_quads(c, s.b.solid, r, 0i64, 300i64, t.width, t.height);
+    drop draw_quads(c, s.b.over, r, 300i64, 40i64, t.width, t.height);
+    drop draw_quads(c, s.b.image, r, 340i64, 4i64, t.width, t.height);
+    drop end_pass(g);
+    a[0i64] = raw kept(t.image, RENDER_LOAD | RENDER_SECOND);
+    drop add_graphics_pass(g, 0i64, 0i64, t.width, t.height, a[0i64...1i64], DepthTarget{ image: depth, what: RENDER_LOAD | RENDER_FORGET, clear: 0u32 }, true);
+    drop cmd_viewport(@g.commands, 0i64, 0i64, t.width, t.height, 0i64, 0i64, t.width, t.height);
+    drop draw_quads(c, s.b.two, r, 344i64, 3i64, t.width, t.height);
+    drop end_pass(g);
+    a[0i64] = raw kept(t.image, RENDER_LOAD);
+    drop add_graphics_pass(g, 0i64, 0i64, t.width, t.height, a[0i64...1i64], NO_DEPTH, true);
+    drop pass_samples(g, layer, STAGE_FRAGMENT);
+    drop cmd_viewport(@g.commands, 0i64, 0i64, t.width, t.height, 0i64, 0i64, t.width, t.height);
+    drop draw_layer(c, s.b.layer, r, 349i64, layer, SAMPLER_NEAREST, t.width, t.height);
+    drop end_pass(g);
+    pass NIL;
+};
+
+fixed int64[4]:ALL_OF_IT = [0i64, 0i64, 0i64, 0i64];
+
+// A device that has just compiled its shaders may be behind for a while: then there is no frame, and the program tries again.
+async func:begin_surely = FrameTarget(VulkanContext->:c, VkSwapchainId:w) {
+    int64:tries = 100i64;
+    while (tries > 0i64) decreases tries {
+        FrameTarget:t = relay (await vk_begin_frame(c, w));
+        if (t.outcome != PresentOutcome.TimedOut) { pass t; }
+        tries = tries - 1i64;
+    }
+    fail Wrong;
+};
+async func:frame_on = PresentOutcome(VulkanContext->:c, Scene->:s, VkSwapchainId:w, int64:moved) {
+    FrameTarget:t = relay (await begin_surely(c, w));
+    if (t.outcome != PresentOutcome.Presented) { pass t.outcome; }
+    relay (await draw_scene(c, s, t, moved));
+    pass (relay (await vk_submit_and_present(c, w, ALL_OF_IT[0i64...0i64])));
+};
+
+async func:check_quiet = NIL(VulkanContext->:c) {
+    VkCounters:n = relay (await vk_counters(c));
+    drop say(`&{n.errors} errors, &{n.warnings} warnings, &{n.sets} sets, &{n.pipelines} pipelines`);
+    pass NIL;
+};
+
+// The picture itself goes to standard output, behind one line.
+async func:golden = NIL(VulkanContext->:c, bool:picture) {
+    Scene:s = relay (await make_scene(c));
+    VkSwapchainId:w = relay (await vk_surface_offscreen(c, WIDTH, HEIGHT));
+    int64:i = 0i64;
+    int64:things = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        PresentOutcome:o = relay (await frame_on(c, @s, w, 4i64 - i));
+        if (o != PresentOutcome.Presented) { fail Wrong; }
+        if (i == 2i64) { things = c.link.things.live; }
+        i = i + 1i64;
+    }
+    if (c.link.things.live != things) { fail Wrong; }           // frames like the last one make nothing new
+    if (c.graph.culled != 0i64) { fail Wrong; }
+    buffer:p = buffer_new(4i64 * (WIDTH * HEIGHT));
+    relay (await vk_readback_frame(c, w, p[0i64...p.len]));
+    relay (await check_quiet(c));
+    if (picture) { discard(raw write_full(STDOUT, p[0i64...p.len])); }
+    else {
+        uint64:h = raw xxh64(p[0i64...p.len], 0u64);
+        drop say(`picture &{h}`);
+    }
+    pass NIL;
+};
+
+// --- Many uploads, in any order, by either way. A model of the images in this program's memory says what has to be in them.
+
+struct:Dice = { uint64:state; };
+func:roll = int64(Dice->:d, int64:most) never fails { d.state = (d.state *% 6364136223846793005u64) +% 1442695040888963407u64; pass (((d.state >> 33u64) =>! int64) % most); };
+
+async func:uploads = NIL(VulkanContext->:c, int64:seed, int64:rounds) {
+    Dice:d = Dice{ state: seed =>! uint64 };
+    int64:n = 6i64;
+    VkImageId[6]:m = [];
+    List<buffer>:model = raw list_init::<buffer>(6i64);
+    int64[6]:side = [16i64, 100i64, 1024i64, 100i64, 2048i64, 33i64];
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:usage = IMAGE_SAMPLED | IMAGE_COPY_TO | IMAGE_COPY_FROM | (is (i >= 3i64) : IMAGE_HOST_COPY : 0i64);
+        int64:format = is (i == 1i64) : FORMAT_R8_UNORM : FORMAT_B8G8R8A8_UNORM;
+        m[i] = VkImageId{ slot: 0i32, gen: 0u32 };
+        VkImageId:one = relay (await vk_create_image(c, ImageDesc{ format: format, second_format: 0i64, width: side[i], height: side[i], levels: 1i64, usage: usage }));
+        m[i] = one;
+        int64:pixel = raw format_bytes(format);
+        buffer:b = buffer_new((side[i] * side[i]) * pixel);
+        // All of it at first: what is in a new image is nobody's business
+        relay (await vk_upload_image_region(c, one, 0i64, 0i64, 0i64, side[i], side[i], b[0i64...b.len], side[i] * pixel));
+        drop list_push(@model, move(b));
+        i = i + 1i64;
+    }
+    int64:round = 0i64;
+    int64:compared = 0i64;
+    buffer:source = buffer_new(20000000i64);
+    i = 0i64;
+    while (i < source.len) decreases (source.len - i) { source[i] = ((i * 7i64) ^ (i >> 9i64)) =>! uint8; i = i + 1i64; }
+    while (round < rounds) decreases (rounds - round) {
+        round = round + 1i64;
+        int64:k = raw roll(@d, n);
+        int64:pixel = is (k == 1i64) : 1i64 : 4i64;
+        int64:x = raw roll(@d, side[k]);
+        int64:y = raw roll(@d, side[k]);
+        int64:w = 1i64 + (raw roll(@d, side[k] - x));
+        int64:h = 1i64 + (raw roll(@d, side[k] - y));
+        int64:stride = (w * pixel) + (raw roll(@d, 3i64) * 5i64);
+        int64:from = raw roll(@d, 1000000i64);
+        if (from + (h * stride) + (w * pixel) <= source.len) {
+            relay (await vk_upload_image_region(c, m[k], 0i64, x, y, w, h, source[from...source.len], stride));
+            int64:r = 0i64;
+            while (r < h) decreases (h - r) {
+                int64:at = ((((y + r) * side[k]) + x) * pixel);
+                int64:q = 0i64;
+                while (q < w * pixel) decreases ((w * pixel) - q) { model[k][at + q] = source[from + (r * stride) + q]; q = q + 1i64; }
+                r = r + 1i64;
+            }
+        }
+        if ((raw roll(@d, 7i64)) == 0i64) {
+            // A frame that looks at one of them, or that has nothing in it
+            relay (await vk_begin_work(c));
+            drop leave_image(@c.graph, raw image_handle(m[raw roll(@d, n)]), STAGE_FRAGMENT, ACCESS_SAMPLED_READ, LAYOUT_READ_ONLY);
+            discard(relay (await vk_submit_work(c)));
+        }
+        if ((raw roll(@d, 10i64)) == 0i64) {
+            k = raw roll(@d, n);
+            pixel = is (k == 1i64) : 1i64 : 4i64;
+            buffer:got = buffer_new((side[k] * side[k]) * pixel);
+            relay (await vk_readback_image(c, raw image_handle(m[k]), 0i64, 0i64, side[k], side[k], got[0i64...got.len]));
+            i = 0i64;
+            while (i < got.len) decreases (got.len - i) { if (got[i] != model[k][i]) { drop say(`image &{k} differs at &{i} in round &{round}`); fail Wrong; } i = i + 1i64; }
+            compared = compared + 1i64;
+        }
+    }
+    drop say(`&{compared > 0i64} compared`);
+    relay (await check_quiet(c));
+    pass NIL;
+};
+
+// --- Buffers: bytes that go in come out as sums
+
+async func:sums = NIL(VulkanContext->:c) {
+    Brushes:b = relay (await make_brushes(c));
+    int64:n = 3000000i64;
+    VkBufferId:from = relay (await vk_create_buffer(c, 4i64 * n, BUFFER_STORAGE | BUFFER_COPY_TO, BufferHome.Device));
+    VkBufferId:to = relay (await vk_create_buffer(c, 4i64 * n, BUFFER_STORAGE | BUFFER_COPY_FROM, BufferHome.Device));
+    VkBufferId:back = relay (await vk_create_buffer(c, 4i64 * n, BUFFER_COPY_TO, BufferHome.ReadBack));
+    buffer:data = buffer_new(4i64 * n);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { int64:v = (i * 2654435761i64) & 4294967295i64; int64:k = 0i64; while (k < 4i64) decreases (4i64 - k) { data[(4i64 * i) + k] = ((v >> (8i64 * k)) & 255i64) =>! uint8; k = k + 1i64; } i = i + 1i64; }
+    relay (await vk_upload_buffer(c, from, 0i64, data[0i64...data.len]));
+    relay (await vk_begin_work(c));
+    drop add_compute_pass(@c.graph);
+    drop pass_uses_buffer(@c.graph, raw buffer_handle(from), STAGE_COMPUTE, ACCESS_STORAGE_READ);
+    drop pass_uses_buffer(@c.graph, raw buffer_handle(to), STAGE_COMPUTE, ACCESS_STORAGE_WRITE);
+    drop cmd_bind_pipeline(@c.graph.commands, raw pipeline_handle(b.sums));
+    PushedDescriptor[2]:d = [PushedDescriptor{ binding: 0i64, type: TYPE_STORAGE, thing: raw buffer_handle(from), offset: 0i64, bytes: 4i64 * n, sampler: 0i64 },
+                             PushedDescriptor{ binding: 1i64, type: TYPE_STORAGE, thing: raw buffer_handle(to), offset: 0i64, bytes: 4i64 * n, sampler: 0i64 }];
+    drop graph_push_descriptors(@c.graph, d[0i64...2i64]);
+    drop cmd_dispatch(@c.graph.commands, 1i64, 1i64, 1i64);
+    drop end_pass(@c.graph);
+    drop add_transfer_pass(@c.graph);
+    drop pass_uses_buffer(@c.graph, raw buffer_handle(to), STAGE_COPY, ACCESS_COPY_READ);
+    drop pass_uses_buffer(@c.graph, raw buffer_handle(back), STAGE_COPY, ACCESS_COPY_WRITE);
+    drop cmd_copy_buffer(@c.graph.commands, raw buffer_handle(to), 0i64, raw buffer_handle(back), 0i64, 4i64 * n);
+    drop end_pass(@c.graph);
+    int64:value = relay (await vk_submit_work(c));
+    relay (await vk_wait_for(c, value));
+    buffer:got = buffer_new(4i64 * n);
+    relay (await vk_read_buffer(c, back, 0i64, got[0i64...got.len]));
+    int64:sum = 0i64;
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        sum = (sum + (i * 2654435761i64)) & 4294967295i64;
+        int64:v = (((got[(4i64 * i) + 3i64] => int64) << 24i64) | ((got[(4i64 * i) + 2i64] => int64) << 16i64)) | (((got[(4i64 * i) + 1i64] => int64) << 8i64) | (got[4i64 * i] => int64));
+        if (v != sum) { drop say(`sum &{i} is &{v}, not &{sum}`); fail Wrong; }
+        i = i + 1i64;
+    }
+    drop say("3000000 sums");
+    relay (await check_quiet(c));
+    pass NIL;
+};
+
+// --- Things come and go. Nothing may pile up, and an old handle never means a new thing.
+
+async func:churn = NIL(VulkanContext->:c, int64:seed) {
+    Scene:s = relay (await make_scene(c));
+    VkSwapchainId:w = relay (await vk_surface_offscreen(c, 200i64, 100i64));
+    Dice:d = Dice{ state: seed =>! uint64 };
+    List<VkImageId>:images = raw list_init::<VkImageId>(32i64);
+    List<VkBufferId>:buffers = raw list_init::<VkBufferId>(32i64);
+    VkImageId:gone = s.picture;
+    bool:some_gone = false;
+    int64:i = 0i64;
+    int64:highest = 0i64;
+    int64:places = 0i64;
+    buffer:p = buffer_new(1048576i64);
+    while (i < 1500i64) decreases (1500i64 - i) {
+        i = i + 1i64;
+        int64:what = raw roll(@d, 10i64);
+        if ((what < 4i64) && (images.count < 60i64)) {
+            int64:side = 1i64 << (raw roll(@d, 10i64));
+            VkImageId:m = relay (await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: side, height: side, levels: 1i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO }));
+            relay (await vk_upload_image_region(c, m, 0i64, 0i64, 0i64, side, side, p[0i64...p.len], is (side < 512i64) : 4i64 * side : 2048i64));
+            int64:place = relay vk_image_place(c, m);
+            if (place > places) { places = place; }
+            drop list_push(@images, m);
+        }
+        else if ((what < 6i64) && (buffers.count < 60i64)) {
+            VkBufferId:b = relay (await vk_create_buffer(c, 1i64 + (raw roll(@d, 3000000i64)), BUFFER_STORAGE | BUFFER_COPY_TO, is ((raw roll(@d, 2i64)) == 0i64) : BufferHome.Device : BufferHome.Mapped));
+            drop list_push(@buffers, b);
+        }
+        else if ((what < 7i64) && (images.count > 0i64)) {
+            gone = raw list_swap_remove(@images, raw roll(@d, images.count));
+            some_gone = true;
+            if (!(raw vk_destroy_image(c, gone))) { fail Wrong; }
+            if (raw vk_destroy_image(c, gone)) { fail Wrong; }
+        }
+        else if ((what < 8i64) && (buffers.count > 0i64)) {
+            VkBufferId:b = raw list_swap_remove(@buffers, raw roll(@d, buffers.count));
+            if (!(raw vk_destroy_buffer(c, b))) { fail Wrong; }
+        }
+        else {
+            PresentOutcome:o = relay (await frame_on(c, @s, w, 0i64));
+            if (o != PresentOutcome.Presented) { fail Wrong; }
+        }
+        if (some_gone) {
+            Result<int64>:r = vk_image_place(c, gone);
+            if (!r.is_error) { fail Wrong; }
+        }
+        if (c.link.things.live > highest) { highest = c.link.things.live; }
+    }
+    while (images.count > 0i64) decreases images.count { VkImageId:m = raw list_pop(@images); discard(raw vk_destroy_image(c, m)); }
+    while (buffers.count > 0i64) decreases buffers.count { VkBufferId:b = raw list_pop(@buffers); discard(raw vk_destroy_buffer(c, b)); }
+    PresentOutcome:o = relay (await frame_on(c, @s, w, 0i64));
+    relay (await vk_wait_for(c, c.link.timeline));
+    VkCounters:n = relay (await vk_counters(c));
+    // What is left on both sides is the same
+    int64:here = c.link.things.live - 1i64;              // an offscreen surface is known here alone
+    drop say(`&{outcome_name(o) ?| ""}: &{n.things - here} things more there than here, highest &{highest < 200i64}, places &{places < 200i64}, memories &{n.memories < 12i64}`);
+    relay (await check_quiet(c));
+    pass NIL;
+};
+
+// --- Windows
+
+// Frames of one colour on a surface, with other sizes in between; each colour is said when its frame is shown, and the program waits for a key, so that somebody can look.
+async func:one_color = PresentOutcome(VulkanContext->:c, VkSwapchainId:w, int64:n) {
+    FrameTarget:t = relay (await begin_surely(c, w));
+    if (t.outcome != PresentOutcome.Presented) { pass t.outcome; }
+    ColorTarget[1]:a = [raw clear_to(t.image, raw bits_of(((n * 50i64) % 256i64) * 4i64), raw bits_of(((n * 90i64) % 256i64) * 4i64), raw bits_of(((n * 20i64) % 256i64) * 4i64), 1065353216u32)];
+    drop add_graphics_pass(@c.graph, 0i64, 0i64, t.width, t.height, a[0i64...1i64], NO_DEPTH, true);
+    drop end_pass(@c.graph);
+    int64[4]:damage = [0i64, 0i64, t.width, t.height];
+    PresentOutcome:o = relay (await vk_submit_and_present(c, w, damage[0i64...4i64]));
+    drop say(`frame &{n} &{outcome_name(o) ?| ""} &{t.width} &{t.height} &{t.index} &{t.age}`);
+    pass o;
+};
+func:wait_for_key = int64() never fails {
+    buffer:b = buffer_new(1i64);
+    Result<int64>:r = sys(0i64, 0i64, b[0i64...1i64].ptr, 1i64);
+    int64:n = r ?| 0i64;
+    pass (is (n == 1i64) : b[0i64] => int64 : 0i64);
+};
+func:number_of = int64(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { v = (v * 10i64) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass v;
+};
+// Keys: n a frame, s a smaller window (100 by 80), l a larger one (300 by 200), z none at all, q the end.
+async func:window = NIL(VulkanContext->:c, int64:x11, int64:width, int64:height) {
+    VkSwapchainId:w = VkSwapchainId{ slot: 0i32, gen: 0u32 };
+    if (x11 > 0i64) { w = relay (await vk_surface_x11(c, x11, width, height, false)); }
+    else { w = relay (await vk_surface_nobody(c, width, height)); }
+    int64:n = 0i64;
+    bool:more = true;
+    while (more) unbounded {
+        int64:k = raw wait_for_key();
+        pick (k) {
+            (110i64) { n = n + 1i64; PresentOutcome:o = relay (await one_color(c, w, n)); if (o != PresentOutcome.Presented) { drop say(`no frame: &{outcome_name(o) ?| ""}`); } },
+            (115i64) { relay vk_surface_resize(c, w, 100i64, 80i64); },
+            (108i64) { relay vk_surface_resize(c, w, 300i64, 200i64); },
+            (122i64) { relay vk_surface_resize(c, w, 0i64, 0i64); },
+            (99i64) { FrameTarget:t = relay (await vk_begin_frame(c, w)); drop vk_cancel_frame(c); drop say(`taken &{t.index}`); },
+            (*) { more = false; }
+        }
+    }
+    relay (await vk_surface_destroy(c, w));
+    drop say("the surface is gone");
+    relay (await check_quiet(c));
+    pass NIL;
+};
+
+// A pool of images that this program shows to itself.
+async func:shared = NIL(VulkanContext->:c) {
+    DmaBufConstraints:k = DmaBufConstraints{ fourcc: FOURCC_XRGB8888, modifiers: [], modifier_count: 1i64 };
+    VkSwapchainId:w = relay (await vk_surface_dmabuf(c, @k, 64i64, 32i64));
+    int64:i = 0i64;
+    int64:shown = -1i64;
+    while (i < 9i64) decreases (9i64 - i) {
+        i = i + 1i64;
+        FrameTarget:t = relay (await begin_surely(c, w));
+        drop say(`&{outcome_name(t.outcome) ?| ""} &{t.index} &{t.age}`);
+        if (t.outcome != PresentOutcome.Presented) { fail Wrong; }
+        ColorTarget[1]:a = [raw clear_to(t.image, raw bits_of(((i * 50i64) % 256i64) * 4i64), 0u32, 0u32, 1065353216u32)];
+        drop add_graphics_pass(@c.graph, 0i64, 0i64, t.width, t.height, a[0i64...1i64], NO_DEPTH, true);
+        drop end_pass(@c.graph);
+        PresentOutcome:o = relay (await vk_submit_and_present(c, w, ALL_OF_IT[0i64...0i64]));
+        if (o != PresentOutcome.Presented) { fail Wrong; }
+        relay vk_pool_submitted(c, w, t.index);
+        // What the other side sees is what a readback gives
+        DmaBufImage:f = relay vk_pool_image(c, w, t.index);
+        int64:bytes = f.offset[0i64] + (f.pitch[0i64] * f.height);
+        int64:map = sys(9i64, 0i64, bytes, 1i64, 1i64, f.file, 0i64) ?| 0i64;
+        if (map <= 0i64) { fail Wrong; }
+        fixed uint8[]:seen = #wild_slice<uint8>(#wild_ptr<uint8>(map), bytes);
+        buffer:sync = buffer_new(8i64);
+        sync[0i64] = 1u8;
+        Result<int64>:s1 = sys(16i64, f.file, 1074291200i64, sync[0i64...8i64].ptr);
+        if (s1.is_error) { fail Wrong; }
+        int64:want = ((((i * 50i64) % 256i64) * 255i64) + 128i64) >> 8i64;
+        int64:red = seen[f.offset[0i64] + (f.pitch[0i64] * 31i64) + 254i64] => int64;
+        if ((red != want) || (seen[f.offset[0i64]] != 0u8)) { drop say(`&{red}, not &{want}`); fail Wrong; }
+        sync[0i64] = 5u8;
+        Result<int64>:s2 = sys(16i64, f.file, 1074291200i64, sync[0i64...8i64].ptr);
+        Result<int64>:u = sys(11i64, #wild_ptr<uint8>(map), bytes);
+        if ((s2.is_error) || (u.is_error)) { fail Wrong; }
+        // The one before comes back when this one is shown
+        if (shown >= 0i64) { relay vk_pool_released(c, w, shown); }
+        shown = t.index;
+        if (i == 5i64) { relay vk_surface_resize(c, w, 80i64, 40i64); }
+    }
+    relay vk_pool_released(c, w, shown);
+    relay (await vk_surface_destroy(c, w));
+    relay (await check_quiet(c));
+    pass NIL;
+};
+
+// --- When the driver is lost. Each of these is with a driver that does it when it is told to.
+
+func:fault = NIL(CmdEncoder->:e, int64:what, int64:a, int64:b) never fails { if (raw begin_cmd(e, OP_FAULT, 3i64)) { drop put(e, what); drop put(e, a); drop put(e, b); } pass NIL; };
+
+// Every call but the last one fails from now on.
+async func:all_fail = NIL(VulkanContext->:c, Scene->:s, VkSwapchainId:w) {
+    Result<FrameTarget>:a = await vk_begin_frame(c, w);
+    if (!a.is_error) { fail Wrong; }
+    if (a.err != EVkContextLost) { fail Wrong; }
+    Result<VkImageId>:b = await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 8i64, height: 8i64, levels: 1i64, usage: IMAGE_SAMPLED });
+    if (!b.is_error) { fail Wrong; }
+    if (b.err != EVkContextLost) { fail Wrong; }
+    uint8[4]:one = [];
+    Result<NIL>:u = await vk_upload_image_region(c, s.picture, 0i64, 0i64, 0i64, 1i64, 1i64, one[0i64...4i64], 4i64);
+    if (!u.is_error) { fail Wrong; }
+    if (u.err != EVkContextLost) { fail Wrong; }
+    Result<NIL>:f = await vk_flush_pipeline_cache(c);
+    if (!f.is_error) { fail Wrong; }
+    if (f.err != EVkContextLost) { fail Wrong; }
+    Result<VkCounters>:n = await vk_counters(c);
+    if (!n.is_error) { fail Wrong; }
+    if (n.err != EVkContextLost) { fail Wrong; }
+    Result<NIL>:k = await vk_wait_for(c, c.link.timeline);
+    if (!k.is_error) { fail Wrong; }
+    if (k.err != EVkContextLost) { fail Wrong; }
+    pass NIL;
+};
+async func:lose_it = NIL(VulkanContext->:c, int64:how) {
+    Scene:s = relay (await make_scene(c));
+    VkSwapchainId:w = relay (await vk_surface_offscreen(c, WIDTH, HEIGHT));
+    PresentOutcome:o = relay (await frame_on(c, @s, w, 0i64));
+    if (o != PresentOutcome.Presented) { fail Wrong; }
+    // It goes with whatever call comes next: here a frame
+    pick (how) {
+        (0i64) { drop fault(@c.link.now, 1i64, 0i64, 0i64); },
+        (1i64) { drop fault(@c.link.now, 2i64, 20000i64, 0i64); c.link.driver.deadlines.call_ms = 50i64; },
+        (2i64) { drop fault(@c.link.now, 3i64, 1000i64, 0i64); },
+        (3i64) { drop fault(@c.link.now, 5i64, 0i64, 0i64); },
+        (4i64) { drop fault(@c.link.now, 6i64, 1000000i64, 0i64); },
+        (*) { }
+    }
+    int64:i = 0i64;
+    Error:why = Wrong;
+    bool:lost = false;
+    while ((!lost) && (i < 3i64)) decreases (3i64 - i) {
+        Result<PresentOutcome>:r = await frame_on(c, @s, w, 0i64);
+        if (r.is_error) { lost = true; why = r.err; }
+        i = i + 1i64;
+    }
+    if ((!lost) || (!(raw vk_is_lost(c)))) { fail Wrong; }
+    string:n = raw name_of(why);
+    string:f = raw fault_name(c.link.driver.fault.kind);
+    drop say(`&{n}: &{f}`);
+    relay (await all_fail(c, @s, w));
+    pass NIL;
+};
+// Answers that can't be true: word `at` of the next one is `v`. What a new image, a new buffer and the counters get to hear.
+async func:lies = NIL(VulkanContext->:c, int64:which) {
+    Scene:s = relay (await make_scene(c));
+    VkSwapchainId:w = relay (await vk_surface_offscreen(c, 64i64, 64i64));
+    int64[14]:at = [0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 1i64, 1i64, 2i64, 2i64, 3i64, 3i64, 2i64, 0i64];
+    int64[14]:v = [0i64, -1i64, 9223372036854775807i64, 1i64, 0i64, 3i64, -8i64, 4611686018427387904i64, 0i64, 4294967296i64, 3i64, -1i64, 2147483648i64, 1099511627776i64];
+    drop fault(@c.link.now, 4i64, at[which], v[which]);
+    Error:why = Wrong;
+    bool:refused = false;
+    if (which % 2i64 == 0i64) {
+        Result<VkImageId>:r = await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 8i64, height: 8i64, levels: 1i64, usage: IMAGE_SAMPLED });
+        if (r.is_error) { refused = true; why = r.err; }
+    }
+    else {
+        Result<VkBufferId>:r = await vk_create_buffer(c, 1000i64, BUFFER_STORAGE, BufferHome.Device);
+        if (r.is_error) { refused = true; why = r.err; }
+    }
+    if (!refused) { fail Wrong; }
+    string:n = raw name_of(why);
+    drop say(`&{n}`);
+    relay (await all_fail(c, @s, w));
+    pass NIL;
+};
+
+// --- What it costs
+
+func:sort = NIL(List<int64>->:l) never fails {
+    int64:i = 1i64;
+    while (i < l.count) decreases (l.count - i) {
+        int64:v = (<-l)[i];
+        int64:k = i;
+        while (k > 0i64) decreases k { if ((<-l)[k - 1i64] <= v) { break; } int64:o = (<-l)[k - 1i64]; (<-l)[k] = o; k = k - 1i64; }
+        (<-l)[k] = v;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+async func:cost = NIL(VulkanContext->:c, int64:rounds) {
+    Scene:s = relay (await make_scene(c));
+    VkSwapchainId:w = relay (await vk_surface_offscreen(c, WIDTH, HEIGHT));
+    PresentOutcome:o = relay (await frame_on(c, @s, w, 0i64));
+    relay (await vk_wait_for(c, c.link.timeline));
+    List<int64>:poll = raw list_init::<int64>(1024i64);
+    List<int64>:empty = raw list_init::<int64>(1024i64);
+    List<int64>:frames = raw list_init::<int64>(64i64);
+    CmdEncoder:none = raw cmd_encoder();
+    int64:i = 0i64;
+    while (i < rounds) decreases (rounds - i) {
+        int64:a = mono_now();
+        discard(relay (await vk_wait(@c.link.driver, 0i64)));
+        int64:b = mono_now();
+        discard(relay (await vk_call(@c.link.driver, @none, 0i64, 2000i64)));
+        int64:e = mono_now();
+        if (i >= rounds / 10i64) { drop list_push(@poll, b - a); drop list_push(@empty, e - b); }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < 60i64) decreases (60i64 - i) {
+        int64:before = c.link.driver.wire_ns;
+        int64:calls = c.link.driver.calls;
+        o = relay (await frame_on(c, @s, w, 0i64));
+        int64:wire = c.link.driver.wire_ns - before;
+        calls = c.link.driver.calls - calls;
+        VkCounters:n = relay (await vk_counters(c));
+        relay (await vk_wait_for(c, c.link.timeline));
+        if (i >= 10i64) { drop list_push(@frames, wire - n.driver_ns); }
+        if (calls > 2i64) { fail Wrong; }
+        i = i + 1i64;
+    }
+    drop sort(@poll);
+    drop sort(@empty);
+    drop sort(@frames);
+    drop say(`poll &{poll[poll.count / 2i64]} &{poll[(poll.count * 99i64) / 100i64]} empty &{empty[empty.count / 2i64]} &{empty[(empty.count * 99i64) / 100i64]} frame &{frames[frames.count / 2i64]}`);
+    // Writing down 1,000 commands asks the kernel for nothing: the whole program is counted from outside
+    pass NIL;
+};
+
+// --- main DRIVER MODE NUMBER SEED VERSION CACHE NAME value NAME value ...
+
+func:text_of = string(cstring[]:argv, int64:i) never fails { if (i >= argv.len) { pass ""; } pass string_concat(string_from_bytes(argv[i].ptr, argv[i].len), ""); };
+
+func:open_files = int64() never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) { Result<int64>:r = sys(72i64, i, 1i64, 0i64); if (!r.is_error) { n = n + 1i64; } i = i + 1i64; }
+    pass n;
+};
+
+async func:with_context = int64(cstring[]:argv, string:mode, int64:number, int64:seed) {
+    VkInitDesc:d = raw init_desc(raw text_of(argv, 1i64));
+    d.gen_seed = seed;
+    d.cache_dir = raw text_of(argv, 6i64);
+    if ((raw number_of(raw text_of(argv, 5i64))) == 3i64) { d.most_version = VULKAN_1_3; }
+    d.env = raw driver_env();
+    int64:i = 7i64;
+    while (i + 1i64 < argv.len) decreases (argv.len - i) {
+        string:name = raw text_of(argv, i);
+        string:value = raw text_of(argv, i + 1i64);
+        if (string_byte_length(name) == 1i64) { d.x11_visual = raw number_of(value); } else { drop env_add(@d.env, string_bytes(name), string_bytes(value)); }
+        i = i + 2i64;
+    }
+    Result<VulkanContext>:r = await vk_init(@d);
+    if (r.is_error) { string:n = raw name_of(r.err); drop say(`no context: &{n}`); pass 0i64; }
+    VulkanContext:c = move(r) ?! Wrong;
+    fixed uint8[]:first = string_bytes(mode);
+    Result<NIL>:done = await vk_wait_for(@c, 0i64);
+    pick (first[0i64]) {
+        (103u8) { done = await golden(@c, number == 0i64); },
+        (117u8) { done = await uploads(@c, number + 1i64, 400i64); },
+        (115u8) { done = await sums(@c); },
+        (101u8) { done = await cost(@c, number); },
+        (99u8) { done = await churn(@c, number + 1i64); },
+        (119u8) { done = await window(@c, number, 200i64, 100i64); },
+        (112u8) { done = await shared(@c); },
+        (108u8) { done = await lose_it(@c, number); },
+        (110u8) { done = await lies(@c, number); },
+        (*) { done = await vk_wait_for(@c, 0i64); }
+    }
+    if (done.is_error) {
+        string:n = raw name_of(done.err);
+        drop say(`failed: &{n}`);
+        buffer:t = buffer_new(MOST_REPORT_BYTES);
+        int64:k = raw fault_text(@c.link.driver.fault, t[0i64...t.len]);
+        discard(raw write_full(STDOUT, t[0i64...k]));
+    }
+    int64:next_one = raw vk_next_seed(@c);
+    Result<NIL>:end_of_it = await vk_shutdown(@c);
+    if (end_of_it.is_error) { drop say("it doesn't end"); }
+    pass next_one;
+};
+
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) { exit 0i32; }
+    string:mode = raw text_of(argv, 2i64);
+    int64:number = raw number_of(raw text_of(argv, 3i64));
+    int64:seed = raw number_of(raw text_of(argv, 4i64));
+    Result<int64>:r = await with_context(argv, mode, number, seed);
+    fixed uint8[]:m = string_bytes(mode);
+    // After a loss: a new context draws the same picture as ever, and knows nothing of the old handles
+    if ((m[0i64] == 108u8) || (m[0i64] == 110u8)) {
+        int64:files = raw open_files();
+        int64:again = r ?| 0i64;
+        if (again <= 1i64) { exit 3i32; }
+        r = await with_context(argv, "golden", 1i64, again);
+        drop say(`&{raw open_files() - files} files more`);
+    }
+    if (r.is_error) { exit 4i32; }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (Wrong)             { exit 116i32; },
+        (BadPath)           { exit 117i32; },
+        (EDriverSpawn)      { exit 118i32; },
+        (EDriverFault)      { exit 119i32; },
+        (EDriverDeadline)   { exit 120i32; },
+        (EDriverProtocol)   { exit 121i32; },
+        (EDriverError)      { exit 122i32; },
+        (EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, DeadlineExceeded) { exit 123i32; },
+        (EVkContextLost, EVkDeviceLost, EVkUnsupported, EVkOutOfMemory, EVkFailed, EVkBadUse, EVkBadPipeline) { exit 124i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

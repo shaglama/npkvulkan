@@ -6,6 +6,7 @@
  *   npkvk_device.c  the instance and the device, and what they can do
  *   npkvk_things.c  buffers, images, memory, samplers, layouts, pipelines
  *   npkvk_frame.c   what is drawn, copied and computed
+ *   npkvk_wsi.c     windows, and images that other programs show
  */
 #ifndef NPKVK_DRV_H
 #define NPKVK_DRV_H
@@ -40,7 +41,8 @@ struct thing {
             VkImage image;
             VkImageView whole, target, second; /* all levels; the first one; that in the second format */
             uint32_t format, second_format, width, height, levels, usage;
-            bool foreign; /* of a swapchain or a pool, which destroys it */
+            bool foreign; /* of a swapchain, which destroys it */
+            uint32_t pool; /* the pool that it is of, plus 1, or 0 */
         } i;
         struct {
             VkDeviceMemory memory;
@@ -64,7 +66,7 @@ struct thing {
             uint32_t vertex_buffers; /* a bit for each that it reads */
             uint32_t depth_format, color_count, color_formats[NPKVK_MOST_COLORS];
         } p;
-        void *other;
+        struct surface *surface;
     };
 };
 
@@ -94,8 +96,8 @@ struct driver {
     uint32_t table_room, timestamp_bits;
     bool robust_alone; /* a pipeline can be robust without all others being it */
     bool cpu_device, host_image_copy, maintenance5, dual_source, device_fault, demote, pipeline_robustness, ycbcr,
-        can_present_x11, can_export_dmabuf, same_device, implicit_sync, present_is_copy, transparent_surface,
-        headless_surface, validation;
+        can_present_x11, can_export_dmabuf, same_device, implicit_sync, present_is_copy, headless_surface,
+        validation, two_format_swapchains, incremental_present, foreign_queues;
 
     VkSemaphore timeline;
     uint64_t signalled; /* the last value that a call has said it will reach */
@@ -114,6 +116,8 @@ struct driver {
 
     uint64_t errors, warnings, pipelines_made, sets_made, batch_ns, memories, live;
     int64_t lost; /* the device is gone */
+    int files_after[4]; /* for the host, behind the answer of this call */
+    int file_count;
 
     /* the call that is looked at or done */
     const int64_t *words;
@@ -161,6 +165,7 @@ void tell_of_fault(void);
 /* --- npkvk_things.c */
 
 bool make_common_things(void);
+VkResult make_views(struct thing *image);
 bool check_thing_command(const int64_t *f, int64_t n);
 int do_thing_command(const int64_t *f, int64_t n);
 void destroy_thing(struct thing *t);
@@ -180,8 +185,31 @@ bool end_check(void);
 int begin_frame_commands(void);
 int do_frame_command(const int64_t *f, int64_t n);
 int submit_frame_commands(uint64_t value, VkSemaphore wait, VkSemaphore signal);
+VkCommandBuffer frame_commands(void);
 uint64_t completed(void);
 int wait_for(uint64_t value);
+
+/* --- npkvk_wsi.c */
+
+struct surface;
+/* The X server, if there is one. A device has to be able to show pictures in a window with the visual of the host. */
+void open_windows(void);
+void close_windows(void);
+bool can_show(VkPhysicalDevice physical, uint32_t family);
+bool check_surface_command(const int64_t *f, int64_t n);
+int do_surface_command(const int64_t *f, int64_t n);
+/* A frame that is shown: whether this image is there to be drawn to; what comes before it, and the commands that make
+ * the image the device's own and give it away again; the semaphores that they wait for and that say that they are over;
+ * and showing it. */
+struct surface *surface_for(int64_t handle, int64_t index);
+void take_image(struct surface *s, uint32_t index);
+void give_image(struct surface *s, uint32_t index);
+VkSemaphore *frame_semaphores(struct surface *s, uint32_t index);
+int show(struct surface *s, uint32_t index, uint64_t value);
+void destroy_surface(struct surface *s);
+void forget_pool_image(struct thing *image);
+/* Its images go with it. */
+void plan_surface_gone(const struct surface *s);
 
 static inline float float_of(int64_t word) {
     uint32_t bits = (uint32_t)word;

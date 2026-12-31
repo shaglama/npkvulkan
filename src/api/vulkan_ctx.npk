@@ -1,0 +1,1245 @@
+mod:vulkan_ctx;
+
+// Vulkan as a renderer uses it: buffers, images and pipelines by handles, frames as graphs of passes, windows. All of it goes through a driver that is a program of its own. When that is lost, every call
+// fails with EVkContextLost, and the only thing left to do is vk_shutdown and a new vk_init: nothing of the old context means anything to the new one.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../bridge/driver_supervisor.npk".*;
+use "../bridge/shm_arena.npk".*;
+use "../bridge/telemetry_fault.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/types_limits.npk".*;
+use "../contracts/wire_opcodes.npk".*;
+use "../encode/cmd_stream.npk".*;
+use "../encode/descriptor_table.npk".*;
+use "../encode/pipeline_cache.npk".*;
+use "../memory/tlsf_allocator.npk".*;
+use "../memory/upload_ring.npk".*;
+use "../sync_graph/hazard_tracker.npk".*;
+use "../sync_graph/render_graph.npk".*;
+use "../wsi/dmabuf_export.npk".*;
+use "../wsi/swapchain_wsi.npk".*;
+use "./driver_link.npk".*;
+
+// --- How it begins
+
+pub struct:VkInitDesc = {
+    string:driver_path;                 // npkvk_drv
+    VkDeadlines:deadlines;
+    VkLimits:limits;
+    int64:most_version;                 // of Vulkan
+    int64:display_dev;                  // the number of the device that shows the pictures, or 0
+    int64:x11_visual;                   // of the windows, or 0 when there are none of an X server
+    int64:gen_seed;                     // 0 at first; after a loss vk_next_seed of the context before
+    string:cache_dir;                   // for what the device has compiled, or ""
+    DriverEnv:env;
+    int64:frame_block;                  // how many bytes of numbers are the same for all shaders of a frame
+};
+// What most programs want: the driver gets those of this program's variables that concern it.
+pub func:init_desc = VkInitDesc(string:driver_path) never fails {
+    DriverEnv:env = raw driver_env();
+    drop env_of_this_program(@env);
+    pass VkInitDesc{ driver_path: string_concat(driver_path, ""), deadlines: DEFAULT_DEADLINES, limits: DEFAULT_VK_LIMITS, most_version: VULKAN_1_4, display_dev: 0i64, x11_visual: 0i64, gen_seed: 0i64,
+                     cache_dir: "", env: move(env), frame_block: 256i64 };
+};
+
+#[derive(Copy)]
+struct:ThingInfo = {
+    int64:bytes;
+    int64:slab; TlsfBlock:block;        // its memory. No slab for what has none of its own
+    int64:format; int64:second_format; int64:width; int64:height; int64:levels; int64:usage;
+    int64:last_use;                     // the last value of the timeline that has to do with it
+    int64:place;                        // in the table of images, or -1
+    int64:copies;                       // that wait to be made
+};
+fixed ThingInfo:NO_INFO = ThingInfo{ bytes: 0i64, slab: -1i64, block: NO_BLOCK, format: 0i64, second_format: 0i64, width: 0i64, height: 0i64, levels: 0i64, usage: 0i64, last_use: 0i64, place: -1i64, copies: 0i64 };
+
+// Pixels, or bytes, that are in the ring and wait for the next frame.
+#[derive(Copy)]
+struct:PendingCopy = { int64:thing; bool:is_image; int64:from; int64:place; int64:level; int64:x; int64:y; int64:width; int64:height; };
+
+#[derive(Copy)]
+pub enum:SurfaceKind = { Window; Shared; Offscreen; };          // of the X server, or of nobody; images that somebody else shows; a plain image
+struct:Surface = { bool:there; SurfaceKind:kind; VkSwapchainId:id; SwapchainState:window; DmaBufSwapPool:pool; int64:image; int64:width; int64:height; int64:frames; };
+
+pub fixed int64:MOST_SURFACES = 16i64;
+
+pub struct:VkCounters = { int64:errors; int64:warnings; int64:pipelines; int64:sets; int64:driver_ns; int64:memories; int64:things; };        // of the driver: `driver_ns` is what the last call took there
+
+pub struct:VulkanContext = {
+    DriverLink:link;
+    VkLimits:limits;
+    GpuMemory:memory;
+    List<ThingInfo>:infos;              // by the places of handles
+    FrameUploadRing:ring;
+    int64:ring_buffer;
+    List<PendingCopy>:copies;
+    int64:blocks;                       // the buffer with the numbers of the last 16 frames
+    int64:block_bytes;
+    int64:frame_number;
+    BindlessTextureTable:table;
+    int64[4]:samplers;
+    PipelineRegistry:pipelines;
+    string:cache_dir;
+    int64:cache_bytes;                  // that were in the file last
+    RenderGraph:graph;                  // of the frame that is open: passes are added to this one
+    TransientPool:transients;
+    int64:heap; int64:heap_bytes; int64:heap_types;             // the memory that they share
+    CmdEncoder:out;
+    bool:in_frame;
+    int64:in_surface;                   // whose frame is open, or -1
+    Surface[16]:surfaces;
+    int64:readback; int64:readback_bytes;
+};
+
+pub func:buffer_handle = int64(VkBufferId:b) pure never fails { pass (raw pack_handle(b.slot, b.gen)); };
+pub func:image_handle = int64(VkImageId:i) pure never fails { pass (raw pack_handle(i.slot, i.gen)); };
+pub func:pipeline_handle = int64(VkPipelineId:p) pure never fails { pass (raw pack_handle(p.slot, p.gen)); };
+pub func:layout_handle = int64(VkLayoutId:l) pure never fails { pass (raw pack_handle(l.slot, l.gen)); };
+pub func:sampler_handle = int64(VkSamplerId:s) pure never fails { pass (raw pack_handle(s.slot, s.gen)); };
+func:image_id = VkImageId(int64:h) pure never fails { GpuHandle:g = raw unpack_handle(h); pass VkImageId{ slot: g.slot, gen: g.gen }; };
+
+func:put_all = NIL(CmdEncoder->:e, fixed int64[]:v) never fails { int64:i = 0i64; while (i < v.len) decreases (v.len - i) { drop put(e, v[i]); i = i + 1i64; } pass NIL; };
+func:command = NIL(CmdEncoder->:e, int64:op, fixed int64[]:v) never fails { if (raw begin_cmd(e, op, v.len)) { drop put_all(e, v); } pass NIL; };
+
+// Every call begins with this: after a loss there is nothing left to be asked, whatever was going on then.
+func:alive = NIL(VulkanContext->:c) { if ((raw is_lost(@c.link.driver)) || (c.link.driver.bridge.closed)) { fail EVkContextLost; } pass NIL; };
+
+// --- Things and their memory
+
+func:info_place = int64(VulkanContext->:c, int64:handle) never fails {
+    int64:i = handle & 4294967295i64;
+    while (c.infos.count <= i) decreases (i + 1i64 - c.infos.count) { drop list_push(@c.infos, NO_INFO); }
+    pass i;
+};
+
+// What the driver says that a new buffer or image needs. Never fewer bytes than it has.
+func:read_needs = MemoryNeeds(VulkanContext->:c, int64:at, int64:least) {
+    int64[4]:w = [];
+    discard(raw get_words(@c.link.driver.bridge, at, w[0i64...4i64]));
+    int64:types = w[2i64] & ((1i64 << c.link.driver.caps.memory_types) - 1i64);
+    if ((w[0i64] < least) || (w[0i64] > TLSF_MOST / 2i64) || (!(raw is_power_of_two(w[1i64]))) || (w[1i64] > 1073741824i64) || (types == 0i64) || (w[3i64] < 0i64) || (w[3i64] > 2i64)) { relay nonsense(@c.link); }
+    pass MemoryNeeds{ size: w[0i64], align: w[1i64], type_bits: types, dedicated: w[3i64] != 0i64 };
+};
+
+async func:new_piece = int64(VulkanContext->:c, int64:bytes, int64:type_index, bool:mapped, int64:own) {
+    int64:m = raw link_handle(@c.link, HandleKind.Memory);
+    if (m == 0i64) { fail EVkOutOfMemory; }
+    int64[5]:v = [m, bytes, type_index, own, is (mapped) : 1i64 : 0i64];
+    drop command(@c.link.now, OP_ALLOC_MEMORY, v[0i64...5i64]);
+    relay (await send_new(@c.link, m, HandleKind.Memory, c.link.driver.deadlines.call_ms));
+    pass m;
+};
+
+// Finds a place, and asks for more memory where there is none.
+async func:place_for = MemoryPlace(VulkanContext->:c, int64:thing, MemoryNeeds:needs, int64:type_index, MemoryClass:class) {
+    MemoryPlace:p = raw find_place(@c.memory, needs, type_index, class);
+    if (p.ok) { pass p; }
+    if (p.new_bytes <= 0i64) { fail EVkOutOfMemory; }
+    bool:mapped = ((class == MemoryClass.Linear) && ((c.link.driver.caps.memory_flags[type_index] & MEMORY_VISIBLE) != 0i64));
+    // The driver wants to know what a piece of its own is for, and then it has to be just as large as that
+    int64:bytes = is (needs.dedicated) : needs.size : p.new_bytes;
+    Result<int64>:m = await new_piece(c, bytes, type_index, mapped, is (needs.dedicated) : thing : 0i64);
+    bool:alone = p.new_dedicated;
+    if ((m.is_error) && (!alone) && (!(raw is_lost(@c.link.driver)))) {
+        // No room for a whole piece, but maybe for this alone
+        alone = true;
+        m = await new_piece(c, (needs.size + TLSF_UNIT - 1i64) & -128i64, type_index, mapped, 0i64);
+        p.new_bytes = (needs.size + TLSF_UNIT - 1i64) & -128i64;
+    }
+    int64:memory = relay m;
+    int64:slab = raw add_slab(@c.memory, memory, p.new_bytes, type_index, class, alone);
+    MemoryPlace:r = is (alone) : (raw take_slab(@c.memory, slab)) : (raw find_place(@c.memory, needs, type_index, class));
+    if (!r.ok) { fail EVkOutOfMemory; }
+    pass r;
+};
+
+// Memory is given back, and a piece of its own with it.
+func:give_memory_back = NIL(VulkanContext->:c, int64:place) never fails {
+    ThingInfo:t = c.infos[place];
+    if (t.slab >= 0i64) {
+        FreedPlace:f = raw free_place(@c.memory, t.slab, t.block);
+        if (f.memory != 0i64) { drop link_destroy(@c.link, f.memory, HandleKind.Memory); }
+    }
+    c.infos[place] = NO_INFO;
+    pass NIL;
+};
+
+// Binds something new to memory. When there is none it is destroyed again.
+async func:settle_in = NIL(VulkanContext->:c, int64:thing, HandleKind:kind, int64:op, MemoryNeeds:needs, int64:required, int64:wanted, MemoryClass:class) {
+    int64:type_index = raw choose_memory_type(c.link.driver.caps.memory_flags[0i64...c.link.driver.caps.memory_types], needs.type_bits, required, wanted);
+    Result<MemoryPlace>:r = await place_for(c, thing, needs, type_index, class);
+    if (r.is_error) { drop link_destroy(@c.link, thing, kind); fail r.err; }
+    MemoryPlace:p = r.value;
+    int64[3]:v = [thing, c.memory.slabs[p.slab].memory, p.block.offset];
+    drop command(@c.link.now, op, v[0i64...3i64]);
+    int64:i = raw info_place(c, thing);
+    c.infos[i] = NO_INFO;
+    c.infos[i].slab = p.slab;
+    c.infos[i].block = p.block;
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub enum:BufferHome = { Device; Mapped; ReadBack; };             // only the GPU has to do with it; bytes are staged into it; the GPU writes what is read here
+
+pub async func:vk_create_buffer = VkBufferId(VulkanContext->:c, int64:bytes, int64:usage, BufferHome:home) {
+    relay alive(c);
+    if ((bytes < 1i64) || (usage < 1i64) || ((usage & ~499i64) != 0i64)) { fail EVkBadUse; }
+    relay (await before_new(@c.link));
+    int64:h = raw link_handle(@c.link, HandleKind.Buffer);
+    if (h == 0i64) { fail EVkOutOfMemory; }
+    int64:at = raw reply_for(@c.link, 4i64);
+    int64[4]:v = [h, bytes, usage, at];
+    drop command(@c.link.now, OP_CREATE_BUFFER, v[0i64...4i64]);
+    relay (await send_new(@c.link, h, HandleKind.Buffer, c.link.driver.deadlines.call_ms));
+    MemoryNeeds:needs = relay read_needs(c, at, bytes);
+    int64:required = is (home == BufferHome.Device) : 0i64 : MEMORY_VISIBLE | MEMORY_COHERENT;
+    int64:wanted = is (home == BufferHome.Device) : MEMORY_DEVICE : (is (home == BufferHome.ReadBack) : MEMORY_CACHED : 0i64);
+    relay (await settle_in(c, h, HandleKind.Buffer, OP_BIND_BUFFER, needs, required, wanted, MemoryClass.Linear));
+    int64:i = h & 4294967295i64;
+    c.infos[i].bytes = bytes;
+    c.infos[i].usage = usage;
+    drop link_track(@c.link, h, 1i64);
+    GpuHandle:g = raw unpack_handle(h);
+    pass VkBufferId{ slot: g.slot, gen: g.gen };
+};
+
+#[derive(Copy)]
+pub struct:ImageDesc = { int64:format; int64:second_format; int64:width; int64:height; int64:levels; int64:usage; };       // `second_format`: that it can be drawn to as well, or 0
+
+func:is_good_image = bool(VulkanContext->:c, ImageDesc:d) never fails {
+    int64:most = c.link.driver.caps.max_image_side;
+    int64:longer = is (d.width > d.height) : d.width : d.height;
+    if ((d.width < 1i64) || (d.height < 1i64) || (longer > most) || (d.levels < 1i64) || (d.levels > MOST_LEVELS) || ((raw format_bytes(d.format)) == 0i64) || (d.usage < 1i64) || ((d.usage & ~4194367i64) != 0i64)) { pass false; }
+    if (((longer >> (d.levels - 1i64)) == 0i64) || ((d.second_format != 0i64) && ((raw format_bytes(d.second_format)) != (raw format_bytes(d.format))))) { pass false; }
+    if (((d.usage & IMAGE_HOST_COPY) != 0i64) && (!c.link.driver.caps.host_image_copy)) { pass false; }
+    pass true;
+};
+func:describe_image = NIL(CmdEncoder->:e, int64:h, ImageDesc:d, int64:at) never fails {
+    int64[8]:v = [h, d.format, d.width, d.height, d.levels, d.usage, d.second_format, at];
+    drop command(e, OP_CREATE_IMAGE, v[0i64...8i64]);
+    pass NIL;
+};
+pub async func:vk_create_image = VkImageId(VulkanContext->:c, ImageDesc:d) {
+    relay alive(c);
+    if (!(raw is_good_image(c, d))) { fail EVkBadUse; }
+    relay (await before_new(@c.link));
+    int64:h = raw link_handle(@c.link, HandleKind.Image);
+    if (h == 0i64) { fail EVkOutOfMemory; }
+    int64:at = raw reply_for(@c.link, 4i64);
+    drop describe_image(@c.link.now, h, d, at);
+    relay (await send_new(@c.link, h, HandleKind.Image, c.link.driver.deadlines.call_ms));
+    MemoryNeeds:needs = relay read_needs(c, at, 1i64);
+    relay (await settle_in(c, h, HandleKind.Image, OP_BIND_IMAGE, needs, 0i64, MEMORY_DEVICE, MemoryClass.Optimal));
+    int64:i = h & 4294967295i64;
+    c.infos[i].format = d.format;
+    c.infos[i].second_format = d.second_format;
+    c.infos[i].width = d.width;
+    c.infos[i].height = d.height;
+    c.infos[i].levels = d.levels;
+    c.infos[i].usage = d.usage;
+    drop link_track(@c.link, h, d.levels);
+    pass raw image_id(h);
+};
+
+// The place of an image in the table that shaders look images up in: it gets one when it is asked for first, and keeps it.
+pub func:vk_image_place = int64(VulkanContext->:c, VkImageId:image) {
+    relay alive(c);
+    if (!(raw is_live(@c.link.things, image.slot, image.gen, HandleKind.Image))) { fail EVkBadUse; }
+    int64:i = image.slot => int64;
+    if (c.infos[i].place >= 0i64) { pass c.infos[i].place; }
+    if ((c.infos[i].usage & IMAGE_SAMPLED) == 0i64) { fail EVkBadUse; }
+    int64:p = raw table_add(@c.table, @c.link.now, raw image_handle(image));
+    if (p < 0i64) { fail EVkOutOfMemory; }
+    c.infos[i].place = p;
+    pass p;
+};
+
+// Nobody may use it from now on; it is destroyed when the GPU is done with it.
+func:retire = bool(VulkanContext->:c, int32:slot, uint32:gen, HandleKind:kind) never fails {
+    int64:after = c.link.timeline + (is (c.in_frame) : 1i64 : 0i64);
+    if (!(raw retire_handle(@c.link.things, slot, gen, kind, after =>! uint64))) { pass false; }
+    pass true;
+};
+// What still waits to be copied there is of no use any more.
+func:forget_copies = NIL(VulkanContext->:c, int64:thing) never fails {
+    int64:kept = 0i64;
+    int64:i = 0i64;
+    while (i < c.copies.count) decreases (c.copies.count - i) {
+        PendingCopy:p = c.copies[i];
+        if (p.thing != thing) { c.copies[kept] = p; kept = kept + 1i64; }
+        i = i + 1i64;
+    }
+    drop list_truncate(@c.copies, kept);
+    pass NIL;
+};
+pub func:vk_destroy_image = bool(VulkanContext->:c, VkImageId:m) never fails {
+    if (!(raw is_live(@c.link.things, m.slot, m.gen, HandleKind.Image))) { pass false; }
+    int64:i = m.slot => int64;
+    if (c.infos[i].slab < 0i64) { pass false; }                 // of a surface
+    if (c.infos[i].place >= 0i64) { discard(raw table_remove(@c.table, c.infos[i].place, c.link.timeline + (is (c.in_frame) : 1i64 : 0i64))); }
+    drop forget_copies(c, raw image_handle(m));
+    pass (raw retire(c, m.slot, m.gen, HandleKind.Image));
+};
+pub func:vk_destroy_pipeline = bool(VulkanContext->:c, VkPipelineId:p) never fails {
+    if (!(raw retire(c, p.slot, p.gen, HandleKind.Pipeline))) { pass false; }
+    pass (raw pipeline_gone(@c.pipelines, raw pipeline_handle(p)));
+};
+
+pub func:vk_destroy_buffer = bool(VulkanContext->:c, VkBufferId:b) never fails {
+    if (!(raw retire(c, b.slot, b.gen, HandleKind.Buffer))) { pass false; }
+    drop forget_copies(c, raw buffer_handle(b));
+    pass true;
+};
+
+// What the GPU has finished with goes, and its memory and its places in the ring and the table can be used again.
+func:collect = NIL(VulkanContext->:c) never fails {
+    int64:over = c.link.driver.completed;
+    drop ring_completed(@c.ring, over);
+    drop table_collect(@c.table, @c.link.now, over);
+    bool:more = true;
+    while (more) unbounded {
+        Collected:g = raw collect_handle(@c.link.things, over =>! uint64);
+        more = g.some;
+        if (more) {
+            int64:h = raw pack_handle(g.handle.slot, g.handle.gen);
+            int64[1]:v = [h];
+            drop command(@c.link.now, OP_DESTROY, v[0i64...1i64]);
+            c.link.destroys = c.link.destroys + 1i64;
+            if (((g.kind == HandleKind.Buffer) || (g.kind == HandleKind.Image)) && ((g.handle.slot => int64) < c.infos.count)) { drop give_memory_back(c, g.handle.slot => int64); }
+        }
+    }
+    pass NIL;
+};
+
+pub async func:vk_create_sampler = VkSamplerId(VulkanContext->:c, bool:linear, int64:beyond, bool:linear_levels) {
+    relay alive(c);
+    if ((beyond < 0i64) || (beyond > 3i64)) { fail EVkBadUse; }
+    relay (await before_new(@c.link));
+    int64:h = raw link_handle(@c.link, HandleKind.Sampler);
+    if (h == 0i64) { fail EVkOutOfMemory; }
+    int64[4]:v = [h, is (linear) : 1i64 : 0i64, beyond, is (linear_levels) : 1i64 : 0i64];
+    drop command(@c.link.now, OP_CREATE_SAMPLER, v[0i64...4i64]);
+    relay (await send_new(@c.link, h, HandleKind.Sampler, c.link.driver.deadlines.call_ms));
+    GpuHandle:g = raw unpack_handle(h);
+    pass VkSamplerId{ slot: g.slot, gen: g.gen };
+};
+pub async func:vk_create_layout = VkLayoutId(VulkanContext->:c, LayoutDesc->:d) {
+    relay alive(c);
+    relay (await before_new(@c.link));
+    int64:h = raw link_handle(@c.link, HandleKind.Layout);
+    if (h == 0i64) { fail EVkOutOfMemory; }
+    drop encode_layout(@c.link.now, h, d);
+    relay (await send_new(@c.link, h, HandleKind.Layout, c.link.driver.deadlines.call_ms));
+    GpuHandle:g = raw unpack_handle(h);
+    pass VkLayoutId{ slot: g.slot, gen: g.gen };
+};
+
+// --- Pipelines, which take long to make: never in the middle of a frame
+
+pub error:EVkBadPipeline;               // vk_pipeline_fault says what is wrong with it
+
+// A shader on its way to the driver. 0 when there is no room before the next call.
+func:stage_shader = int64(VulkanContext->:c, uint32[]:words) never fails {
+    int64:at = raw alloc_ring_batch_slice(@c.link.driver.slab, 4i64 * words.len, 4i64);
+    if (at < 0i64) { pass 0i64; }
+    discard(raw put_shared(@c.link.driver.bridge, at, #wild_slice<uint8>((words.ptr) =>! wild uint8->, 4i64 * words.len)));
+    pass at;
+};
+pub func:vk_pipeline_fault = PipelineFault(VulkanContext->:c, GraphicsPipelineDesc->:d) never fails { pass (raw graphics_fault(d, @c.link.driver.caps, true)); };
+
+async func:finish_pipeline = VkPipelineId(VulkanContext->:c, int64:h, int64:at, int64:layout, bool:compute) {
+    relay (await send_new(@c.link, h, HandleKind.Pipeline, c.link.driver.deadlines.pipeline_ms));
+    int64[1]:w = [];
+    discard(raw get_words(@c.link.driver.bridge, at, w[0i64...1i64]));
+    drop pipeline_made(@c.pipelines, PipelineRecord{ pipeline: h, layout: layout, compute: compute, nanoseconds: is (w[0i64] < 0i64) : 0i64 : w[0i64] });
+    GpuHandle:g = raw unpack_handle(h);
+    pass VkPipelineId{ slot: g.slot, gen: g.gen };
+};
+pub async func:vk_create_pipeline = VkPipelineId(VulkanContext->:c, GraphicsPipelineDesc->:d) {
+    relay alive(c);
+    if (c.pipelines.in_frame) { fail EVkBadUse; }
+    if ((raw vk_pipeline_fault(c, d)) != PipelineFault.None) { fail EVkBadPipeline; }
+    if (!(raw link_has(@c.link, d.layout, HandleKind.Layout))) { fail EVkBadUse; }
+    relay (await send_all(c));                  // the shaders need room
+    int64:h = raw link_handle(@c.link, HandleKind.Pipeline);
+    if (h == 0i64) { fail EVkOutOfMemory; }
+    int64:vertex = raw stage_shader(c, d.vertex[0i64...d.vertex.count]);
+    int64:fragment = raw stage_shader(c, d.fragment[0i64...d.fragment.count]);
+    int64:at = raw reply_for(@c.link, 1i64);
+    drop encode_graphics(@c.link.now, h, d, vertex, fragment, at);
+    pass (relay (await finish_pipeline(c, h, at, d.layout, false)));
+};
+pub async func:vk_create_compute_pipeline = VkPipelineId(VulkanContext->:c, ComputePipelineDesc->:d) {
+    relay alive(c);
+    if (c.pipelines.in_frame) { fail EVkBadUse; }
+    if ((raw compute_fault(d, @c.link.driver.caps, true)) != PipelineFault.None) { fail EVkBadPipeline; }
+    if (!(raw link_has(@c.link, d.layout, HandleKind.Layout))) { fail EVkBadUse; }
+    relay (await send_all(c));
+    int64:h = raw link_handle(@c.link, HandleKind.Pipeline);
+    if (h == 0i64) { fail EVkOutOfMemory; }
+    int64:shader = raw stage_shader(c, d.shader[0i64...d.shader.count]);
+    int64:at = raw reply_for(@c.link, 1i64);
+    drop encode_compute(@c.link.now, h, d, shader, at);
+    pass (relay (await finish_pipeline(c, h, at, d.layout, true)));
+};
+// Some of a list of pipelines, so that the caller can do something else between two of them. How long each took is in c.pipelines.made.
+pub async func:vk_warm_pipelines = List<VkPipelineId>(VulkanContext->:c, List<GraphicsPipelineDesc>->:all, int64:first, int64:count) {
+    relay alive(c);
+    List<VkPipelineId>:made = raw list_init::<VkPipelineId>(8i64);
+    int64:i = is (first < 0i64) : 0i64 : first;
+    while ((i < all.count) && (i < first + count)) decreases (all.count - i) {
+        GraphicsPipelineDesc->:d = @(<-all)[i];
+        VkPipelineId:p = relay (await vk_create_pipeline(c, d));
+        drop list_push(@made, p);
+        i = i + 1i64;
+    }
+    pass (move(made));
+};
+
+async func:send_all = NIL(VulkanContext->:c) {
+    CallEnd:e = relay (await send_now(@c.link, c.link.driver.deadlines.call_ms));
+    if (e.code != 0i64) { drop give_up_driver(@c.link.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+    pass NIL;
+};
+
+// What the device has compiled goes to its file, when there is more of it than the last time.
+pub async func:vk_flush_pipeline_cache = NIL(VulkanContext->:c) {
+    relay alive(c);
+    if (string_byte_length(c.cache_dir) == 0i64) { pass NIL; }
+    relay (await send_all(c));
+    int64:room = raw staging_left(@c.link.driver.slab);
+    int64:at = raw alloc_ring_batch_slice(@c.link.driver.slab, room - 256i64, 8i64);
+    int64:answer = raw reply_for(@c.link, 1i64);
+    int64[3]:v = [at, room - 256i64, answer];
+    drop command(@c.link.now, OP_CACHE_GET, v[0i64...3i64]);
+    relay (await send_all(c));
+    int64[1]:w = [];
+    discard(raw get_words(@c.link.driver.bridge, answer, w[0i64...1i64]));
+    int64:bytes = w[0i64];
+    if ((bytes < 32i64) || (bytes > MOST_CACHE_BYTES) || (bytes > room - 256i64) || (bytes <= c.cache_bytes)) { pass NIL; }
+    buffer:data = buffer_new(bytes);
+    discard(raw get_shared(@c.link.driver.bridge, at, data[0i64...bytes]));
+    if (raw store_pipeline_cache_file(c.cache_dir, @c.link.driver.caps, data[0i64...bytes])) { c.cache_bytes = bytes; }
+    pass NIL;
+};
+async func:seed_pipeline_cache = NIL(VulkanContext->:c) {
+    if (string_byte_length(c.cache_dir) == 0i64) { pass NIL; }
+    List<uint8>:data = raw load_pipeline_cache_file(c.cache_dir, @c.link.driver.caps);
+    if (data.count == 0i64) { pass NIL; }
+    int64:at = raw alloc_ring_batch_slice(@c.link.driver.slab, data.count, 8i64);
+    if (at < 0i64) { pass NIL; }
+    discard(raw put_shared(@c.link.driver.bridge, at, data[0i64...data.count]));
+    int64[2]:v = [at, data.count];
+    drop command(@c.link.now, OP_CACHE_SEED, v[0i64...2i64]);
+    CallEnd:e = relay (await send_now(@c.link, c.link.driver.deadlines.pipeline_ms));
+    if (e.code == 0i64) { c.cache_bytes = data.count; }         // else it begins with nothing
+    pass NIL;
+};
+
+// --- Uploads
+
+fixed int64:RING_USES = 243i64;         // everything but indirect draws and being copied to: STORAGE, UNIFORM, INDEX, VERTEX, COPY_FROM and COPY_TO
+
+async func:new_ring = NIL(VulkanContext->:c, int64:bytes) {
+    VkBufferId:b = relay (await vk_create_buffer(c, bytes, RING_USES, BufferHome.Mapped));
+    if (c.ring_buffer != 0i64) { GpuHandle:g = raw unpack_handle(c.ring_buffer); discard(raw retire(c, g.slot, g.gen, HandleKind.Buffer)); }
+    c.ring_buffer = raw buffer_handle(b);
+    c.ring = raw upload_ring(bytes);
+    pass NIL;
+};
+
+// So that there is room for so many bytes in the ring: the GPU has to be done with a frame, or what waits has to go to it, or the ring is too small for what a frame has.
+async func:make_ring_room = NIL(VulkanContext->:c, int64:bytes) {
+    int64:first = raw ring_waits_for(@c.ring);
+    if (first > 0i64) { relay (await wait_until(@c.link, first)); drop collect(c); pass NIL; }
+    if ((c.copies.count > 0i64) && (!c.in_frame)) { relay (await send_copies(c)); pass NIL; }
+    int64:size = is (bytes > c.ring.size) : 2i64 * bytes : 2i64 * c.ring.size;
+    if (size > MOST_RING_BYTES) { fail EVkOutOfMemory; }
+    relay (await new_ring(c, size));
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:Staged = { int64:buffer_handle; int64:offset; int64:bytes; };
+
+// Bytes for the shaders of the next frame. Where the GPU finds them: they are good for one frame.
+pub async func:vk_stage = Staged(VulkanContext->:c, fixed uint8[]:bytes, int64:align) {
+    relay alive(c);
+    if ((bytes.len < 1i64) || (bytes.len > SHM_BYTES - STAGING_AT - 8i64)) { fail EVkBadUse; }
+    while (true) unbounded {
+        int64:p = raw stage_bytes(@c.link.driver, @c.ring, @c.link.now, c.ring_buffer, bytes, align);
+        if (p >= 0i64) { pass Staged{ buffer_handle: c.ring_buffer, offset: p, bytes: bytes.len }; }
+        if (p == NO_SHARED_ROOM) { relay (await send_all(c)); }
+        else { relay (await make_ring_room(c, bytes.len)); }
+    }
+    fail EVkFailed;
+};
+
+// The numbers that are the same for all shaders of this frame, as set 0, binding 0. What to give to cmd_bind_frame.
+pub func:vk_frame_block = int64(VulkanContext->:c, fixed uint8[]:bytes) {
+    relay alive(c);
+    if ((bytes.len < 1i64) || (bytes.len > c.block_bytes) || ((raw staging_left(@c.link.driver.slab)) < bytes.len + 8i64)) { fail EVkBadUse; }
+    int64:at = raw alloc_ring_batch_slice(@c.link.driver.slab, bytes.len, 8i64);
+    discard(raw put_shared(@c.link.driver.bridge, at, bytes));
+    int64:place = (c.frame_number & 15i64) * c.block_bytes;
+    drop cmd_stage(@c.link.now, at, bytes.len, c.blocks, place);
+    pass place;
+};
+// A buffer that all shaders of all frames can read, as set 0, binding 1 to 3: tables that don't change. Nothing may be on its way to the GPU.
+pub async func:vk_frame_buffer = NIL(VulkanContext->:c, int64:binding, VkBufferId:b, int64:offset, int64:bytes) {
+    relay alive(c);
+    if ((binding < 1i64) || (binding > 3i64) || (!(raw is_live(@c.link.things, b.slot, b.gen, HandleKind.Buffer)))) { fail EVkBadUse; }
+    int64[4]:v = [binding, raw buffer_handle(b), offset, bytes];
+    drop command(@c.link.now, OP_FRAME_BUFFER, v[0i64...4i64]);
+    relay (await send_all(c));
+    pass NIL;
+};
+
+func:level_side = int64(int64:side, int64:level) pure never fails { int64:s = side >> level; pass (is (s < 1i64) : 1i64 : s); };
+
+// Whether a frame that is on its way, or one that is written, may look at this image.
+func:is_busy = bool(VulkanContext->:c, int64:place) never fails {
+    ThingInfo:t = c.infos[place];
+    int64:last = is (t.place >= 0i64) : c.link.timeline : t.last_use;
+    pass ((last > c.link.driver.completed) || (t.copies > 0i64) || c.in_frame);
+};
+
+// Pixels for a part of an image, rows of them `stride` bytes apart. They are there for the next frame, whatever else it does with the image.
+pub async func:vk_upload_image_region = NIL(VulkanContext->:c, VkImageId:image, int64:level, int64:x, int64:y, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) {
+    relay alive(c);
+    if (!(raw is_live(@c.link.things, image.slot, image.gen, HandleKind.Image))) { fail EVkBadUse; }
+    int64:place = image.slot => int64;
+    ThingInfo:t = c.infos[place];
+    int64:pixel = raw format_bytes(t.format);
+    if ((t.slab < 0i64) || (level < 0i64) || (level >= t.levels) || (x < 0i64) || (y < 0i64) || (width < 1i64) || (height < 1i64)) { fail EVkBadUse; }
+    int64:w = raw level_side(t.width, level);
+    int64:h = raw level_side(t.height, level);
+    int64:row = width * pixel;
+    if ((x > w) || (y > h) || (width > w - x) || (height > h - y) || (stride < row) || (stride > 1073741824i64) || (bytes.len < ((height - 1i64) * stride) + row)) { fail EVkBadUse; }
+    int64:handle = raw image_handle(image);
+    int64:state = raw state_place(@c.link.states, image.slot, image.gen, 0i64);
+    int64:before = c.link.states.states[state].layout;
+    bool:quiet = ((level == 0i64) && (t.levels == 1i64) && ((before == LAYOUT_UNDEFINED) || (before == LAYOUT_READ_ONLY)));
+    UploadWay:way = raw upload_way(c.link.driver.caps.host_image_copy && quiet, t.usage, raw is_busy(c, place));
+    if ((way == UploadWay.ByGpu) && ((t.usage & IMAGE_COPY_TO) == 0i64)) { fail EVkBadUse; }
+    int64:done = 0i64;
+    while (done < height) unbounded {
+        fixed uint8[]:rest = bytes[(done * stride)...bytes.len];
+        if (way == UploadWay.ByCpu) {
+            int64:n = raw band_rows(row, height - done, (raw staging_left(@c.link.driver.slab)) - 16i64);
+            if (n == 0i64) { relay (await send_all(c)); continue; }
+            int64:at = raw alloc_ring_batch_slice(@c.link.driver.slab, n * row, 16i64);
+            int64:k = 0i64;
+            while (k < n) decreases (n - k) { discard(raw put_shared(@c.link.driver.bridge, at + (k * row), rest[(k * stride)...((k * stride) + row)])); k = k + 1i64; }
+            int64[9]:v = [handle, x, y + done, width, n, at, width, before, LAYOUT_READ_ONLY];
+            drop command(@c.link.now, OP_UPLOAD_HOST, v[0i64...9i64]);
+            before = LAYOUT_READ_ONLY;
+            c.link.states.states[state] = NEVER_USED;
+            c.link.states.states[state].layout = LAYOUT_READ_ONLY;
+            done = done + n;
+        }
+        else {
+            StagedRows:s = raw stage_image_rect(@c.link.driver, @c.ring, @c.link.now, c.ring_buffer, rest, stride, row, height - done);
+            if (s.rows == 0i64) {
+                if (s.place == NO_SHARED_ROOM) { relay (await send_all(c)); }
+                else { relay (await make_ring_room(c, is (row * (height - done) > 4194304i64) : 4194304i64 : row * (height - done))); }
+                continue;
+            }
+            drop list_push(@c.copies, PendingCopy{ thing: handle, is_image: true, from: c.ring_buffer, place: s.place, level: level, x: x, y: y + done, width: width, height: s.rows });
+            c.infos[place].copies = c.infos[place].copies + 1i64;
+            done = done + s.rows;
+        }
+    }
+    pass NIL;
+};
+// Bytes for a part of a buffer, for the next frame.
+pub async func:vk_upload_buffer = NIL(VulkanContext->:c, VkBufferId:b, int64:offset, fixed uint8[]:bytes) {
+    relay alive(c);
+    if (!(raw is_live(@c.link.things, b.slot, b.gen, HandleKind.Buffer))) { fail EVkBadUse; }
+    int64:place = b.slot => int64;
+    if ((offset < 0i64) || (offset > c.infos[place].bytes) || (bytes.len < 1i64) || (bytes.len > c.infos[place].bytes - offset) || ((c.infos[place].usage & BUFFER_COPY_TO) == 0i64)) { fail EVkBadUse; }
+    int64:done = 0i64;
+    while (done < bytes.len) decreases (bytes.len - done) {
+        int64:n = is (bytes.len - done > 4194304i64) : 4194304i64 : bytes.len - done;
+        Staged:s = relay (await vk_stage(c, bytes[done...(done + n)], 16i64));
+        drop list_push(@c.copies, PendingCopy{ thing: raw buffer_handle(b), is_image: false, from: s.buffer_handle, place: s.offset, level: 0i64, x: offset + done, y: 0i64, width: n, height: 1i64 });
+        c.infos[place].copies = c.infos[place].copies + 1i64;
+        done = done + n;
+    }
+    pass NIL;
+};
+
+func:overlap = bool(PendingCopy:a, PendingCopy:b) pure never fails {
+    pass ((a.thing == b.thing) && (a.level == b.level) && (a.x < b.x + b.width) && (b.x < a.x + a.width) && (a.y < b.y + b.height) && (b.y < a.y + a.height));
+};
+// The copies that wait, before everything else of a frame. Those to the same image need no order among themselves unless they overlap.
+func:encode_copies = NIL(VulkanContext->:c) never fails {
+    int64:i = 0i64;
+    while (i < c.copies.count) decreases (c.copies.count - i) {
+        PendingCopy:p = c.copies[i];
+        GpuHandle:h = raw unpack_handle(p.thing);
+        bool:first = true;
+        int64:k = i;
+        while (first && (k > 0i64)) decreases k {
+            k = k - 1i64;
+            if ((c.copies[k].thing == p.thing) && (c.copies[k].level == p.level)) { first = (raw overlap(c.copies[k], p)); if (!first) { k = 0i64; } }
+        }
+        // The first one of an image, or one onto pixels of another: it has to wait
+        bool:near = false;
+        k = 0i64;
+        while (k < i) decreases (i - k) { near = (near || ((c.copies[k].thing == p.thing) && (c.copies[k].level == p.level))); first = (first || (raw overlap(c.copies[k], p))); k = k + 1i64; }
+        if (first || (!near)) {
+            Sync2Barrier:b = raw use_resource(@c.link.states, h.slot, h.gen, p.level, STAGE_COPY, ACCESS_COPY_WRITE, is (p.is_image) : LAYOUT_COPY_TO : LAYOUT_UNDEFINED, false);
+            if (b.needed) {
+                ImageBarrier[1]:m = [ImageBarrier{ image: p.thing, before_stages: b.before_stages, before_access: b.before_access, after_stages: b.after_stages, after_access: b.after_access,
+                                                   before_layout: b.before_layout, after_layout: b.after_layout, level: p.level, levels: 1i64 }];
+                BufferBarrier[1]:u = [BufferBarrier{ buffer_handle: p.thing, before_stages: b.before_stages, before_access: b.before_access, after_stages: b.after_stages, after_access: b.after_access }];
+                drop cmd_pipeline_barrier2(@c.out, m[0i64...(is (p.is_image) : 1i64 : 0i64)], u[0i64...(is (p.is_image) : 0i64 : 1i64)]);
+            }
+        }
+        if (p.is_image) { drop cmd_copy_to_image(@c.out, p.from, p.place, p.width, p.thing, ImagePart{ level: p.level, x: p.x, y: p.y, width: p.width, height: p.height }); }
+        else { drop cmd_copy_buffer(@c.out, p.from, p.place, p.thing, p.x, p.width); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// After a call that had them.
+func:copies_made = NIL(VulkanContext->:c, int64:value) never fails {
+    int64:i = 0i64;
+    while (i < c.copies.count) decreases (c.copies.count - i) {
+        int64:p = c.copies[i].thing & 4294967295i64;
+        c.infos[p].copies = 0i64;
+        c.infos[p].last_use = value;
+        i = i + 1i64;
+    }
+    drop list_clear(@c.copies);
+    drop ring_submitted(@c.ring, value);
+    pass NIL;
+};
+
+// All that waits for a call, before the commands of a frame.
+func:begin_out = NIL(VulkanContext->:c) never fails {
+    drop reset_encoder(@c.out);
+    drop append_words(@c.out, @c.link.now, 0i64, c.link.now.words.count, c.link.now.commands);
+    if (c.link.now.fault != EncodeFault.None) { c.out.fault = c.link.now.fault; }
+    drop reset_encoder(@c.link.now);
+    c.link.destroys = 0i64;
+    pass NIL;
+};
+// Commands that the GPU gets without anything being shown. The value that says that they are over.
+async func:submit_out = int64(VulkanContext->:c) {
+    if (!(raw encoder_is_good(@c.out))) { drop give_up_driver(@c.link.driver, VkFault.Refused); fail EVkBadUse; }
+    int64:value = c.link.timeline + 1i64;
+    CallEnd:e = relay (await vk_call(@c.link.driver, @c.out, value, c.link.driver.deadlines.call_ms));
+    if (e.code != 0i64) { drop give_up_driver(@c.link.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+    c.link.timeline = value;
+    pass value;
+};
+// The copies alone, when there is no frame to go with.
+async func:send_copies = NIL(VulkanContext->:c) {
+    relay (await wait_turn(c, 6i64));
+    drop begin_out(c);
+    drop encode_copies(c);
+    int64:value = relay (await submit_out(c));
+    drop copies_made(c, value);
+    drop collect(c);
+    pass NIL;
+};
+
+// So that no more than `behind` calls are on their way: the driver has room for eight.
+async func:wait_turn = NIL(VulkanContext->:c, int64:behind) {
+    if (c.link.timeline - c.link.driver.completed > behind) { relay (await wait_until(@c.link, c.link.timeline - behind)); drop collect(c); }
+    pass NIL;
+};
+
+// --- Surfaces
+
+func:surface_place = int64(VulkanContext->:c, VkSwapchainId:id) never fails {
+    int64:i = 0i64;
+    while (i < MOST_SURFACES) decreases (MOST_SURFACES - i) { if (c.surfaces[i].there && (c.surfaces[i].id.slot == id.slot) && (c.surfaces[i].id.gen == id.gen)) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+func:has_room = bool(VulkanContext->:c) never fails {
+    int64:i = 0i64;
+    while (i < MOST_SURFACES) decreases (MOST_SURFACES - i) { if (!c.surfaces[i].there) { pass true; } i = i + 1i64; }
+    pass false;
+};
+func:no_window = SwapchainState() never fails {
+    pass SwapchainState{ handle: 0i64, newest: false, width: 0i64, height: 0i64, real_width: 0i64, real_height: 0i64, second_format: 0i64, count: 0i64, images: [], taken: -1i64, again: false, dead: true,
+                         transparent: false, copied: false };
+};
+func:no_surface = Surface() never fails {
+    pass Surface{ there: false, kind: SurfaceKind.Offscreen, id: VkSwapchainId{ slot: 0i32, gen: 0u32 }, window: raw no_window(), pool: raw no_pool(), image: 0i64, width: 0i64, height: 0i64, frames: 0i64 };
+};
+func:add_surface = VkSwapchainId(VulkanContext->:c, SurfaceKind:kind, int64:handle, SwapchainState:w, move DmaBufSwapPool:p, int64:width, int64:height) never fails {
+    GpuHandle:g = raw unpack_handle(handle);
+    VkSwapchainId:id = VkSwapchainId{ slot: g.slot, gen: g.gen };
+    int64:i = 0i64;
+    while (i < MOST_SURFACES) decreases (MOST_SURFACES - i) {
+        if (!c.surfaces[i].there) {
+            c.surfaces[i] = Surface{ there: true, kind: kind, id: id, window: w, pool: move(p), image: 0i64, width: width, height: height, frames: 0i64 };
+            pass id;
+        }
+        i = i + 1i64;
+    }
+    pass id;
+};
+
+// A window of the X server, which belongs to the caller. It has to be there until vk_surface_destroy has returned.
+pub async func:vk_surface_x11 = VkSwapchainId(VulkanContext->:c, int64:window, int64:width, int64:height, bool:newest) {
+    relay alive(c);
+    if (!c.link.driver.caps.can_present_x11) { fail EVkUnsupported; }
+    if (!(raw has_room(c))) { fail EVkOutOfMemory; }
+    SwapchainState:s = relay (await create_surface(@c.link, WsiSurfaceDesc{ kind: SURFACE_X11, window: window, width: width, height: height, newest: newest }));
+    pass (raw add_surface(c, SurfaceKind.Window, s.handle, s, raw no_pool(), width, height));
+};
+// One that shows its frames to nobody, but goes the same way as a window. For tests.
+pub async func:vk_surface_nobody = VkSwapchainId(VulkanContext->:c, int64:width, int64:height) {
+    relay alive(c);
+    if (!c.link.driver.caps.headless_surface) { fail EVkUnsupported; }
+    if (!(raw has_room(c))) { fail EVkOutOfMemory; }
+    SwapchainState:s = relay (await create_surface(@c.link, WsiSurfaceDesc{ kind: SURFACE_HEADLESS, window: 0i64, width: width, height: height, newest: false }));
+    pass (raw add_surface(c, SurfaceKind.Window, s.handle, s, raw no_pool(), width, height));
+};
+// Images that somebody else shows, a Wayland compositor or the kernel, who can take these modifiers.
+pub async func:vk_surface_dmabuf = VkSwapchainId(VulkanContext->:c, DmaBufConstraints->:constraints, int64:width, int64:height) {
+    relay alive(c);
+    if (!(raw has_room(c))) { fail EVkOutOfMemory; }
+    DmaBufSwapPool:p = relay (await pool_create(@c.link, constraints, width, height));
+    int64:h = p.handle;
+    pass (raw add_surface(c, SurfaceKind.Shared, h, raw no_window(), move(p), width, height));
+};
+// A plain image that keeps its pixels, for pictures that are read back.
+pub async func:vk_surface_offscreen = VkSwapchainId(VulkanContext->:c, int64:width, int64:height) {
+    relay alive(c);
+    if (!(raw has_room(c))) { fail EVkOutOfMemory; }
+    int64:h = raw link_handle(@c.link, HandleKind.Swapchain);           // the driver knows nothing of this one
+    if (h == 0i64) { fail EVkOutOfMemory; }
+    pass (raw add_surface(c, SurfaceKind.Offscreen, h, raw no_window(), raw no_pool(), width, height));
+};
+
+pub func:vk_surface_resize = NIL(VulkanContext->:c, VkSwapchainId:id, int64:width, int64:height) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if ((i < 0i64) || (c.in_surface == i)) { fail EVkBadUse; }
+    bool:other = ((c.surfaces[i].width != width) || (c.surfaces[i].height != height));
+    c.surfaces[i].width = width;
+    c.surfaces[i].height = height;
+    pick (c.surfaces[i].kind) {
+        (SurfaceKind.Window) { drop recreate_swapchain_on_resize(@c.surfaces[i].window, width, height); },
+        (SurfaceKind.Shared) { drop pool_resize(@c.link, @c.surfaces[i].pool, width, height); },
+        (SurfaceKind.Offscreen) { if (other) { drop forget_offscreen(c, i); } }
+    }
+    pass NIL;
+};
+func:forget_offscreen = NIL(VulkanContext->:c, int64:i) never fails {
+    if (c.surfaces[i].image != 0i64) { discard(raw vk_destroy_image(c, raw image_id(c.surfaces[i].image))); }
+    c.surfaces[i].image = 0i64;
+    c.surfaces[i].frames = 0i64;
+    pass NIL;
+};
+// When this has returned the driver has nothing to do with the window any more.
+pub async func:vk_surface_destroy = NIL(VulkanContext->:c, VkSwapchainId:id) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if ((i < 0i64) || (c.in_surface == i)) { fail EVkBadUse; }
+    c.surfaces[i].there = false;
+    pick (c.surfaces[i].kind) {
+        (SurfaceKind.Offscreen) { drop forget_offscreen(c, i); drop link_drop(@c.link, raw pack_handle(id.slot, id.gen), HandleKind.Swapchain); },
+        (SurfaceKind.Window) { relay (await destroy_swapchain_and_surface(@c.link, @c.surfaces[i].window)); },
+        (SurfaceKind.Shared) { relay (await wait_until(@c.link, c.link.timeline)); drop pool_destroy(@c.link, @c.surfaces[i].pool); relay (await send_all(c)); }
+    }
+    pass NIL;
+};
+// What a surface is like: whether one can see through it, and whether each frame is sent to the X server as pixels, which is slow.
+#[derive(Copy)]
+pub struct:SurfaceNature = { bool:transparent; bool:copied; };
+pub func:vk_surface_nature = SurfaceNature(VulkanContext->:c, VkSwapchainId:id) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if (i < 0i64) { fail EVkBadUse; }
+    pick (c.surfaces[i].kind) {
+        (SurfaceKind.Window) { pass SurfaceNature{ transparent: c.surfaces[i].window.transparent, copied: c.surfaces[i].window.copied }; },
+        (SurfaceKind.Shared) { pass SurfaceNature{ transparent: c.surfaces[i].pool.fourcc == FOURCC_ARGB8888, copied: false }; },
+        (SurfaceKind.Offscreen) { pass SurfaceNature{ transparent: true, copied: false }; }
+    }
+};
+
+// For whoever shows the images of a pool: the file and the layout of one, of which a buffer is made once; that it is shown from now on; that it isn't any more.
+pub func:vk_pool_image = DmaBufImage(VulkanContext->:c, VkSwapchainId:id, int64:index) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if (i < 0i64) { fail EVkBadUse; }
+    DmaBufImage:m = raw pool_image(@c.surfaces[i].pool, index);
+    if (m.file < 0i64) { fail EVkBadUse; }
+    pass m;
+};
+pub func:vk_pool_submitted = NIL(VulkanContext->:c, VkSwapchainId:id, int64:index) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if (i < 0i64) { fail EVkBadUse; }
+    if (!(raw pool_submitted(@c.surfaces[i].pool, index))) { fail EVkBadUse; }
+    pass NIL;
+};
+pub func:vk_pool_released = NIL(VulkanContext->:c, VkSwapchainId:id, int64:index) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if (i < 0i64) { fail EVkBadUse; }
+    if (!(raw pool_released(@c.link, @c.surfaces[i].pool, index))) { fail EVkBadUse; }
+    pass NIL;
+};
+
+// --- Frames
+
+// What a frame is drawn into. All but `outcome` is only good when that is Presented. `age`: how many frames ago what is in the image was the newest one, 1 for the last; 0 when there is nothing.
+#[derive(Copy)]
+pub struct:FrameTarget = { PresentOutcome:outcome; int64:image; int64:index; int64:age; int64:width; int64:height; int64:second_format; };
+func:no_target = FrameTarget(PresentOutcome:o) pure never fails { pass FrameTarget{ outcome: o, image: 0i64, index: -1i64, age: 0i64, width: 0i64, height: 0i64, second_format: 0i64 }; };
+
+// Begins a frame. If there is no image now, `outcome` says why, and there is no frame. Else passes go into c.graph until vk_submit_and_present or vk_cancel_frame.
+pub async func:vk_begin_frame = FrameTarget(VulkanContext->:c, VkSwapchainId:id) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if ((i < 0i64) || c.in_frame) { fail EVkBadUse; }
+    // The GPU may be a few frames behind, but not more
+    if (c.link.timeline - c.link.driver.completed >= c.limits.frames) {
+        CallEnd:e = relay (await vk_wait(@c.link.driver, (c.link.timeline - c.limits.frames) + 1i64));
+        if (e.code == R_TIMEOUT) { pass raw no_target(PresentOutcome.TimedOut); }
+        if (e.code != 0i64) { drop give_up_driver(@c.link.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+    }
+    drop collect(c);
+    FrameTarget:t = raw no_target(PresentOutcome.Presented);
+    pick (c.surfaces[i].kind) {
+        (SurfaceKind.Window) {
+            Acquired:a = relay (await acquire_next_image_bounded(@c.link, @c.surfaces[i].window));
+            if (a.outcome != PresentOutcome.Presented) { pass raw no_target(a.outcome); }
+            t.image = a.image;
+            t.index = a.index;
+            t.width = c.surfaces[i].window.real_width;
+            t.height = c.surfaces[i].window.real_height;
+            t.second_format = c.surfaces[i].window.second_format;
+        },
+        (SurfaceKind.Shared) {
+            PoolFrame:a = relay (await pool_acquire(@c.link, @c.surfaces[i].pool));
+            if (a.outcome != PresentOutcome.Presented) { pass raw no_target(a.outcome); }
+            t.image = a.image;
+            t.index = a.index;
+            t.age = a.age;
+            t.width = c.surfaces[i].width;
+            t.height = c.surfaces[i].height;
+            t.second_format = FORMAT_B8G8R8A8_SRGB;
+        },
+        (SurfaceKind.Offscreen) {
+            if ((c.surfaces[i].width <= 0i64) || (c.surfaces[i].height <= 0i64)) { pass raw no_target(PresentOutcome.Skipped); }
+            if (c.surfaces[i].image == 0i64) {
+                ImageDesc:d = ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: FORMAT_B8G8R8A8_SRGB, width: c.surfaces[i].width, height: c.surfaces[i].height, levels: 1i64,
+                                         usage: IMAGE_COLOR | IMAGE_COPY_FROM | IMAGE_COPY_TO | IMAGE_SAMPLED };
+                VkImageId:m = relay (await vk_create_image(c, d));
+                c.surfaces[i].image = raw image_handle(m);
+            }
+            t.image = c.surfaces[i].image;
+            t.index = 0i64;
+            t.age = is (c.surfaces[i].frames > 0i64) : 1i64 : 0i64;
+            t.width = c.surfaces[i].width;
+            t.height = c.surfaces[i].height;
+            t.second_format = FORMAT_B8G8R8A8_SRGB;
+        }
+    }
+    drop open_frame(c, i);
+    pass t;
+};
+func:open_frame = NIL(VulkanContext->:c, int64:surface) never fails {
+    drop reset_graph(@c.graph);
+    c.in_frame = true;
+    c.in_surface = surface;
+    c.pipelines.in_frame = true;
+    c.frame_number = c.frame_number + 1i64;
+    c.transients.frame = c.transients.frame + 1i64;
+    pass NIL;
+};
+func:close_frame = NIL(VulkanContext->:c) never fails {
+    drop reset_graph(@c.graph);
+    c.in_frame = false;
+    c.in_surface = -1i64;
+    c.pipelines.in_frame = false;
+    pass NIL;
+};
+// Work that is shown nowhere: passes go into c.graph, and vk_submit_work sends them off.
+pub async func:vk_begin_work = NIL(VulkanContext->:c) {
+    relay alive(c);
+    if (c.in_frame) { fail EVkBadUse; }
+    relay (await wait_turn(c, 6i64));
+    drop collect(c);
+    drop open_frame(c, -1i64);
+    pass NIL;
+};
+// There is nothing to be drawn after all. The image is there for the next frame.
+pub func:vk_cancel_frame = NIL(VulkanContext->:c) never fails { drop close_frame(c); pass NIL; };
+
+// --- The images that only live in a frame
+
+func:transient_desc = ImageDesc(TransientDesc:d) pure never fails { pass ImageDesc{ format: d.format, second_format: d.second_format, width: d.width, height: d.height, levels: 1i64, usage: d.usage }; };
+
+// An image that has no memory yet. What it needs is in the shared memory at `at` after the next call.
+func:describe_transient = int64(VulkanContext->:c, TransientDesc:d, int64:at) never fails {
+    int64:h = raw link_handle(@c.link, HandleKind.Image);
+    if (h != 0i64) { drop describe_image(@c.link.now, h, raw transient_desc(d), at); }
+    pass h;
+};
+// One that no frame has needed for so long goes. False when there is none.
+func:forget_unused = bool(VulkanContext->:c, int64:frames) never fails {
+    int64:i = raw pool_unused(@c.transients, frames);
+    if (i < 0i64) { pass false; }
+    GpuHandle:g = raw unpack_handle(c.transients.images[i].handle);
+    drop pool_forget(@c.transients, i);
+    discard(raw retire(c, g.slot, g.gen, HandleKind.Image));
+    pass true;
+};
+func:drop_heap = NIL(VulkanContext->:c) never fails {
+    bool:more = true;
+    c.transients.frame = c.transients.frame + 1i64;
+    while (more) unbounded { more = raw forget_unused(c, 0i64); }
+    if (c.heap != 0i64) { GpuHandle:g = raw unpack_handle(c.heap); discard(raw retire(c, g.slot, g.gen, HandleKind.Memory)); }
+    c.heap = 0i64;
+    c.heap_bytes = 0i64;
+    pass NIL;
+};
+
+// Finds or makes the images of the frame, each at its place in the memory that they share. A frame like the one before needs nothing new.
+async func:resolve_transients = NIL(VulkanContext->:c) {
+    int64:n = c.graph.transients.count;
+    int64:types = -1i64;
+    int64:i = 0i64;
+    // What each kind needs. One that is new is asked for once, by way of an image that is destroyed again
+    while (i < n) decreases (n - i) {
+        if (c.graph.transients[i].first >= 0i64) {
+            TransientDesc:d = c.graph.transients[i].desc;
+            int64:like = raw pooled_like(@c.transients, d);
+            int64:bytes = 0i64;
+            int64:align = 1i64;
+            int64:bits = 0i64;
+            if (like >= 0i64) { bytes = c.transients.images[like].bytes; align = c.transients.images[like].align; bits = c.transients.images[like].type_bits; }
+            else {
+                if (!(raw is_good_image(c, raw transient_desc(d)))) { fail EVkBadUse; }
+                relay (await before_new(@c.link));
+                int64:at = raw reply_for(@c.link, 4i64);
+                int64:h = raw describe_transient(c, d, at);
+                if (h == 0i64) { fail EVkOutOfMemory; }
+                relay (await send_new(@c.link, h, HandleKind.Image, c.link.driver.deadlines.call_ms));
+                MemoryNeeds:m = relay read_needs(c, at, 1i64);
+                bytes = m.size;
+                align = m.align;
+                bits = m.type_bits;
+                // It waits at a place that no image of a frame can have, until the first one needs it
+                drop keep_pooled(@c.transients, PooledImage{ desc: d, bytes: bytes, align: align, type_bits: bits, offset: -1i64 - bytes, handle: h, frame: 0i64 });
+            }
+            c.graph.transients[i].bytes = bytes;
+            c.graph.transients[i].align = align;
+            types = types & bits;
+        }
+        i = i + 1i64;
+    }
+    int64:most = raw place_transients(@c.graph);
+    if (most == 0i64) { pass NIL; }
+    int64:type_index = raw choose_memory_type(c.link.driver.caps.memory_flags[0i64...c.link.driver.caps.memory_types], types, 0i64, MEMORY_DEVICE);
+    if (type_index < 0i64) { fail EVkUnsupported; }             // no memory is good for all of them
+    if ((most > c.heap_bytes) || (((types >> c.heap_types) & 1i64) == 0i64)) {
+        // A larger piece, with some room for the next one that is a little larger still. The images in the old one can't move
+        int64:bytes = ((most + (most / 4i64)) + 1048575i64) & -1048576i64;
+        List<PooledImage>:unbound = raw list_init::<PooledImage>(8i64);
+        i = c.transients.images.count;
+        while (i > 0i64) decreases i { i = i - 1i64; PooledImage:m = c.transients.images[i]; if (m.offset < 0i64) { drop list_push(@unbound, m); drop pool_forget(@c.transients, i); } }
+        drop drop_heap(c);
+        while (unbound.count > 0i64) decreases unbound.count { drop keep_pooled(@c.transients, raw list_pop(@unbound)); }
+        int64:heap = relay (await new_piece(c, bytes, type_index, false, 0i64));
+        c.heap = heap;
+        c.heap_bytes = bytes;
+        c.heap_types = type_index;
+    }
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        TransientImage:t = c.graph.transients[i];
+        if (t.first >= 0i64) {
+            int64:h = raw pooled_at(@c.transients, t.desc, t.offset);
+            if (h == 0i64) {
+                int64:waiting = raw pooled_waiting(@c.transients, t.desc);
+                if (waiting >= 0i64) {
+                    c.transients.images[waiting].offset = t.offset;
+                    c.transients.images[waiting].frame = c.transients.frame;
+                    h = c.transients.images[waiting].handle;
+                }
+                else {
+                    relay (await before_new(@c.link));
+                    int64:at = raw reply_for(@c.link, 4i64);
+                    if (at < 0i64) { relay (await send_all(c)); at = raw reply_for(@c.link, 4i64); }
+                    h = raw describe_transient(c, t.desc, at);
+                    if (h == 0i64) { fail EVkOutOfMemory; }
+                    drop keep_pooled(@c.transients, PooledImage{ desc: t.desc, bytes: t.bytes, align: t.align, type_bits: 1i64 << c.heap_types, offset: t.offset, handle: h, frame: c.transients.frame });
+                }
+                int64[3]:v = [h, c.heap, t.offset];
+                drop command(@c.link.now, OP_BIND_IMAGE, v[0i64...3i64]);
+                drop link_track(@c.link, h, 1i64);
+            }
+            c.graph.transients[i].handle = h;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// All of an open frame, written to c.out.
+async func:write_frame = NIL(VulkanContext->:c) {
+    if (!(raw compile_render_graph(@c.graph))) { drop close_frame(c); fail EVkBadUse; }
+    if (c.graph.transients.count > 0i64) { relay (await resolve_transients(c)); }
+    drop begin_out(c);
+    drop encode_copies(c);
+    if (!(raw encode_render_graph(@c.graph, @c.transients, @c.link.states, @c.out))) { drop give_up_driver(@c.link.driver, VkFault.Refused); drop close_frame(c); fail EVkBadUse; }
+    pass NIL;
+};
+// The frame is on its way: what it uses is busy until then.
+func:frame_sent = NIL(VulkanContext->:c, int64:value) never fails {
+    c.link.timeline = value;
+    int64:i = 0i64;
+    while (i < c.graph.uses.count) decreases (c.graph.uses.count - i) {
+        int64:h = c.graph.uses[i].thing;
+        if (h > 0i64) { int64:p = raw info_place(c, h); c.infos[p].last_use = value; }
+        i = i + 1i64;
+    }
+    drop copies_made(c, value);
+    // Images that the last hundred frames had no use for
+    bool:more = true;
+    while (more) unbounded { more = raw forget_unused(c, 100i64); }
+    drop close_frame(c);
+    drop collect(c);
+    pass NIL;
+};
+
+// The passes of c.graph go to the GPU, and what they have drawn is shown. `damage`: x, y, width and height of what has changed, or nothing when it may be all.
+pub async func:vk_submit_and_present = PresentOutcome(VulkanContext->:c, VkSwapchainId:id, fixed int64[]:damage) {
+    relay alive(c);
+    int64:s = raw surface_place(c, id);
+    if ((s < 0i64) || (!c.in_frame) || (c.in_surface != s)) { fail EVkBadUse; }
+    SurfaceKind:kind = c.surfaces[s].kind;
+    pick (kind) {
+        (SurfaceKind.Window) { drop leave_image(@c.graph, c.surfaces[s].window.images[c.surfaces[s].window.taken], STAGE_NONE, ACCESS_NONE, LAYOUT_PRESENT); },
+        (SurfaceKind.Shared) { drop leave_image(@c.graph, c.surfaces[s].pool.images[c.surfaces[s].pool.taken].handle, STAGE_ALL, ACCESS_NONE, LAYOUT_GENERAL); },
+        (SurfaceKind.Offscreen) { drop leave_image(@c.graph, c.surfaces[s].image, STAGE_COPY, ACCESS_COPY_READ, LAYOUT_COPY_FROM); }
+    }
+    relay (await write_frame(c));
+    if (kind == SurfaceKind.Offscreen) {
+        int64:value = relay (await submit_out(c));
+        c.surfaces[s].frames = c.surfaces[s].frames + 1i64;
+        drop frame_sent(c, value);
+        pass PresentOutcome.Presented;
+    }
+    int64:n = damage.len >> 2i64;
+    if ((kind == SurfaceKind.Window) && (n > 0i64) && (n <= MOST_DAMAGE)) { if (raw begin_cmd(@c.out, OP_DAMAGE, 1i64 + (4i64 * n))) { drop put(@c.out, n); drop put_all(@c.out, damage[0i64...(4i64 * n)]); } }
+    if (!(raw encoder_is_good(@c.out))) { drop give_up_driver(@c.link.driver, VkFault.Refused); drop close_frame(c); fail EVkBadUse; }
+    int64:value = c.link.timeline + 1i64;
+    PresentOutcome:o = PresentOutcome.Presented;
+    if (kind == SurfaceKind.Window) { o = relay (await present_bounded(@c.link, @c.surfaces[s].window, @c.out, value)); }
+    else { o = relay (await pool_present(@c.link, @c.surfaces[s].pool, @c.out, value)); }
+    drop frame_sent(c, value);
+    pass o;
+};
+// The passes of c.graph go to the GPU. The value of the timeline that says that they are over.
+pub async func:vk_submit_work = int64(VulkanContext->:c) {
+    relay alive(c);
+    if ((!c.in_frame) || (c.in_surface >= 0i64)) { fail EVkBadUse; }
+    relay (await write_frame(c));
+    int64:value = relay (await submit_out(c));
+    drop frame_sent(c, value);
+    pass value;
+};
+
+// Whether the GPU is done with what had this value.
+pub async func:vk_timeline_reached = bool(VulkanContext->:c, int64:value) {
+    relay alive(c);
+    if (value <= c.link.driver.completed) { pass true; }
+    if (value > c.link.timeline) { fail EVkBadUse; }
+    CallEnd:e = relay (await vk_wait(@c.link.driver, 0i64));
+    if (e.code != 0i64) { drop give_up_driver(@c.link.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+    drop collect(c);
+    pass (value <= c.link.driver.completed);
+};
+pub async func:vk_wait_for = NIL(VulkanContext->:c, int64:value) {
+    relay alive(c);
+    if (value > c.link.timeline) { fail EVkBadUse; }
+    relay (await wait_until(@c.link, value));
+    drop collect(c);
+    pass NIL;
+};
+
+// --- Back again
+
+// Bytes of a mapped buffer that the GPU is done with.
+pub async func:vk_read_buffer = NIL(VulkanContext->:c, VkBufferId:b, int64:offset, uint8[]:out) {
+    relay alive(c);
+    if (!(raw is_live(@c.link.things, b.slot, b.gen, HandleKind.Buffer))) { fail EVkBadUse; }
+    if ((offset < 0i64) || (out.len > c.infos[b.slot => int64].bytes - offset)) { fail EVkBadUse; }
+    int64:done = 0i64;
+    while (done < out.len) unbounded {
+        if ((raw staging_left(@c.link.driver.slab)) < 65536i64) { relay (await send_all(c)); }
+        int64:room = (raw staging_left(@c.link.driver.slab)) - 16i64;
+        int64:n = is (out.len - done > room) : room : out.len - done;
+        int64:at = raw alloc_ring_batch_slice(@c.link.driver.slab, n, 8i64);
+        int64[4]:v = [raw buffer_handle(b), offset + done, n, at];
+        drop command(@c.link.now, OP_READ_MEMORY, v[0i64...4i64]);
+        relay (await send_all(c));
+        discard(raw get_shared(@c.link.driver.bridge, at, out[done...(done + n)]));
+        done = done + n;
+    }
+    pass NIL;
+};
+
+// The pixels of a part of an image, one row directly behind the other. Waits for the GPU: for tests and pictures of the screen, not for frames.
+pub async func:vk_readback_image = NIL(VulkanContext->:c, int64:image, int64:x, int64:y, int64:width, int64:height, uint8[]:out) {
+    relay alive(c);
+    int64:p = image & 4294967295i64;
+    if ((c.in_frame) || (!(raw link_has(@c.link, image, HandleKind.Image))) || (p >= c.infos.count)) { fail EVkBadUse; }
+    int64:pixel = raw format_bytes(c.infos[p].format);
+    int64:bytes = width * height * pixel;
+    if ((pixel == 0i64) || (width < 1i64) || (height < 1i64) || (x < 0i64) || (y < 0i64) || (width > c.infos[p].width - x) || (height > c.infos[p].height - y) || (out.len != bytes)
+        || ((c.infos[p].usage & IMAGE_COPY_FROM) == 0i64)) { fail EVkBadUse; }
+    if (bytes > c.readback_bytes) {
+        if (c.readback != 0i64) { GpuHandle:g = raw unpack_handle(c.readback); discard(raw retire(c, g.slot, g.gen, HandleKind.Buffer)); c.readback = 0i64; c.readback_bytes = 0i64; }
+        VkBufferId:b = relay (await vk_create_buffer(c, bytes, BUFFER_COPY_TO, BufferHome.ReadBack));
+        c.readback = raw buffer_handle(b);
+        c.readback_bytes = bytes;
+    }
+    relay (await vk_begin_work(c));
+    drop add_transfer_pass(@c.graph);
+    drop pass_copies_from(@c.graph, image, 0i64);
+    drop pass_uses_buffer(@c.graph, c.readback, STAGE_COPY, ACCESS_COPY_WRITE);
+    drop cmd_copy_from_image(@c.graph.commands, image, ImagePart{ level: 0i64, x: x, y: y, width: width, height: height }, c.readback, 0i64, width);
+    drop end_pass(@c.graph);
+    drop add_transfer_pass(@c.graph);
+    drop pass_uses_buffer(@c.graph, c.readback, STAGE_HOST, ACCESS_HOST_READ);
+    c.graph.passes[c.graph.passes.count - 1i64].keeps = true;
+    drop end_pass(@c.graph);
+    int64:value = relay (await vk_submit_work(c));
+    relay (await vk_wait_for(c, value));
+    GpuHandle:g = raw unpack_handle(c.readback);
+    relay (await vk_read_buffer(c, VkBufferId{ slot: g.slot, gen: g.gen }, 0i64, out));
+    pass NIL;
+};
+// The last frame of an offscreen surface.
+pub async func:vk_readback_frame = NIL(VulkanContext->:c, VkSwapchainId:id, uint8[]:out) {
+    relay alive(c);
+    int64:i = raw surface_place(c, id);
+    if (i < 0i64) { fail EVkBadUse; }
+    if ((c.surfaces[i].kind != SurfaceKind.Offscreen) || (c.surfaces[i].image == 0i64)) { fail EVkBadUse; }
+    relay (await vk_readback_image(c, c.surfaces[i].image, 0i64, 0i64, c.surfaces[i].width, c.surfaces[i].height, out));
+    pass NIL;
+};
+
+pub async func:vk_counters = VkCounters(VulkanContext->:c) {
+    relay alive(c);
+    relay (await send_all(c));
+    int64:at = raw reply_for(@c.link, 7i64);
+    int64[1]:v = [at];
+    drop command(@c.link.now, OP_COUNTERS, v[0i64...1i64]);
+    relay (await send_all(c));
+    int64[7]:w = [];
+    discard(raw get_words(@c.link.driver.bridge, at, w[0i64...7i64]));
+    pass VkCounters{ errors: w[0i64], warnings: w[1i64], pipelines: w[2i64], sets: w[3i64], driver_ns: w[4i64], memories: w[5i64], things: w[6i64] };
+};
+
+// --- The beginning and the end
+
+pub fixed int64:SAMPLER_NEAREST = 0i64;                 // those that shaders find in the table: pixels as they are, or between them; the edge goes on, or the picture repeats
+pub fixed int64:SAMPLER_LINEAR = 1i64;
+pub fixed int64:SAMPLER_NEAREST_REPEAT = 2i64;
+pub fixed int64:SAMPLER_LINEAR_REPEAT = 3i64;
+
+async func:furnish = NIL(VulkanContext->:c) {
+    relay (await seed_pipeline_cache(c));
+    relay (await new_ring(c, c.limits.staging_bytes));
+    VkBufferId:blocks = relay (await vk_create_buffer(c, 16i64 * c.block_bytes, BUFFER_UNIFORM, BufferHome.Mapped));
+    c.blocks = raw buffer_handle(blocks);
+    int64[4]:f = [0i64, c.blocks, 0i64, c.block_bytes];
+    // The buffer has to have its memory before the set can have the buffer
+    relay (await send_all(c));
+    drop command(@c.link.now, OP_FRAME_BUFFER, f[0i64...4i64]);
+    // An image that shows nothing, for every place of the table
+    VkImageId:none = relay (await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 1i64, height: 1i64, levels: 1i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO }));
+    relay (await send_all(c));
+    c.table = raw texture_table(c.link.driver.caps.max_bindless_images, raw image_handle(none));
+    drop clear_table(@c.table, @c.link.now);
+    uint8[4]:clear = [];
+    relay (await vk_upload_image_region(c, none, 0i64, 0i64, 0i64, 1i64, 1i64, clear[0i64...4i64], 4i64));
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        VkSamplerId:s = relay (await vk_create_sampler(c, (i & 1i64) == 1i64, is (i < 2i64) : 2i64 : 0i64, true));
+        c.samplers[i] = raw sampler_handle(s);
+        int64[3]:v = [i, c.samplers[i], 1i64];
+        drop command(@c.link.now, OP_TABLE_SAMPLER, v[0i64...3i64]);
+        i = i + 1i64;
+    }
+    // The image that shows nothing is in its layout before anybody looks at it
+    relay (await vk_begin_work(c));
+    drop leave_image(@c.graph, raw image_handle(none), STAGE_VERTEX | STAGE_FRAGMENT | STAGE_COMPUTE, ACCESS_SAMPLED_READ, LAYOUT_READ_ONLY);
+    discard(relay (await vk_submit_work(c)));
+    pass NIL;
+};
+
+func:bare_context = VulkanContext(move DriverSupervisor:d, VkLimits:wanted, int64:seed, int64:frame_block, move string:cache_dir) never fails {
+    int64:align = d.caps.min_uniform_align;
+    int64:block = is (frame_block < 16i64) : 16i64 : (is (frame_block > 16384i64) : 16384i64 : frame_block);
+    VkLimits:limits = wanted;
+    if (limits.frames < 1i64) { limits.frames = 1i64; }
+    if (limits.frames > 6i64) { limits.frames = 6i64; }
+    pass VulkanContext{ link: raw driver_link(move(d), is (seed < 1i64) : 1i64 : seed), limits: limits, memory: raw gpu_memory(limits.slab_bytes), infos: raw list_init::<ThingInfo>(64i64),
+                        ring: raw upload_ring(256i64), ring_buffer: 0i64, copies: raw list_init::<PendingCopy>(16i64), blocks: 0i64, block_bytes: (block + align - 1i64) & ~(align - 1i64), frame_number: 0i64,
+                        table: raw texture_table(1i64, 0i64), samplers: [], pipelines: raw pipeline_registry(), cache_dir: move(cache_dir), cache_bytes: 0i64, graph: raw render_graph(),
+                        transients: raw transient_pool(), heap: 0i64, heap_bytes: 0i64, heap_types: 0i64, out: raw cmd_encoder(), in_frame: false, in_surface: -1i64,
+                        surfaces: [raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(),
+                                   raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface(), raw no_surface()],
+                        readback: 0i64, readback_bytes: 0i64 };
+};
+
+// Starts the driver and its device. Fails EVkUnsupported when no device is good enough, and with an error of the bridge when the driver can't be started. Nothing is left running then.
+pub async func:vk_init = VulkanContext(VkInitDesc->:desc) {
+    Path:p = relay path_parse(string_concat(desc.driver_path, ""));
+    if (desc.gen_seed > 1i64) { drop env_add_number(@desc.env, "NPKVK_GEN_SEED", desc.gen_seed); }
+    if (desc.display_dev > 0i64) { drop env_add_number(@desc.env, "NPKVK_DISPLAY_DEV", desc.display_dev); }
+    if (desc.x11_visual > 0i64) { drop env_add_number(@desc.env, "NPKVK_X11_VISUAL", desc.x11_visual); }
+    drop env_add_number(@desc.env, "NPKVK_GPU_WAIT_MS", desc.deadlines.gpu_wait_ms);
+    DriverSupervisor:d = relay (await spawn_vk_driver(p, desc.deadlines, desc.most_version, @desc.env));
+    VulkanContext:c = raw bare_context(move(d), desc.limits, desc.gen_seed, desc.frame_block, string_concat(desc.cache_dir, ""));
+    Result<NIL>:r = await furnish(@c);
+    if (r.is_error) {
+        Error:why = r.err;
+        Result<NIL>:e = await reap_vk_driver(@c.link.driver, raw duration_ns(1000000000i64));
+        if (e.is_error) { }
+        fail why;
+    }
+    pass (move(c));
+};
+
+// What is left of a context that is lost, or that nobody needs any more: always works, and the driver is gone after it. Files of images that others show are closed.
+pub async func:vk_shutdown = NIL(VulkanContext->:c) {
+    if (!(raw is_lost(@c.link.driver))) {
+        Result<NIL>:f = await vk_flush_pipeline_cache(c);
+        if (f.is_error) { }
+        // Windows are given up before the driver goes
+        c.in_surface = -1i64;
+        c.in_frame = false;
+        int64:i = 0i64;
+        while (i < MOST_SURFACES) decreases (MOST_SURFACES - i) {
+            if (c.surfaces[i].there) { Result<NIL>:r = await vk_surface_destroy(c, c.surfaces[i].id); if (r.is_error) { } }
+            i = i + 1i64;
+        }
+    }
+    int64:i = 0i64;
+    while (i < MOST_SURFACES) decreases (MOST_SURFACES - i) { drop pool_close_files(@c.surfaces[i].pool); i = i + 1i64; }
+    Result<NIL>:e = await reap_vk_driver(@c.link.driver, raw duration_ns(2000000000i64));
+    if (e.is_error) { }
+    pass NIL;
+};
+
+pub func:vk_is_lost = bool(VulkanContext->:c) never fails { pass ((raw is_lost(@c.link.driver)) || (c.link.driver.bridge.closed)); };
+// For the context that comes after this one.
+pub func:vk_next_seed = int64(VulkanContext->:c) never fails { pass ((raw next_seed(@c.link.things)) => int64); };
+pub func:vk_driver_pid = int64(VulkanContext->:c) never fails { pass (raw driver_pid(@c.link.driver)); };

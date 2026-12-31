@@ -303,7 +303,7 @@ pub func:pipeline_made = NIL(PipelineRegistry->:r, PipelineRecord:p) never fails
 pub func:pipeline_gone = bool(PipelineRegistry->:r, int64:pipeline) never fails {
     int64:i = 0i64;
     while (i < r.made.count) decreases (r.made.count - i) {
-        if (r.made[i].pipeline == pipeline) { discard(raw list_swap_remove(@r.made, i)); pass true; }
+        if (r.made[i].pipeline == pipeline) { discard(raw list_remove(@r.made, i)); pass true; }
         i = i + 1i64;
     }
     pass false;

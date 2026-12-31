@@ -193,7 +193,7 @@ func:cut_node = int32(TlsfPool->:p, int32:n, int64:bytes) never fails {
     pass m;
 };
 
-func:is_power_of_two = bool(int64:v) pure never fails { pass ((v > 0i64) && ((v & (v - 1i64)) == 0i64)); };
+pub func:is_power_of_two = bool(int64:v) pure never fails { pass ((v > 0i64) && ((v & (v - 1i64)) == 0i64)); };
 
 // So many bytes, beginning at a multiple of `align`, a power of two. NO_BLOCK when there is no room.
 pub func:tlsf_alloc = TlsfBlock(TlsfPool->:p, int64:size, int64:align) never fails {

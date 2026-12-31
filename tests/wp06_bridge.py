@@ -30,7 +30,7 @@ def allowed(w: list[int], asked: int) -> bool:
             and 128 <= w[N] <= 256 and w[N] % 4 == 0 and power(w[N + 1], 131072) and power(w[N + 2], 256) and 4096 <= w[N + 3] <= 1 << 20 and 128 <= w[N + 4] <= 1 << 20
             and power(w[N + 5], 256) and power(w[N + 6], 256) and 1 <= w[N + 7] <= 4096 and 0 <= w[N + 8] <= 1 << 60 and 1 <= types <= 32
             and all(0 <= f <= (65535 if i < types else 0) for i, f in enumerate(w[T:T + 32])) and any(f & 6 == 6 for f in w[T:T + 32]) and any(f & 1 for f in w[T:T + 32])
-            and (w[T + 32] == 0 or 36 <= w[T + 32] <= 64) and 0 <= w[T + 33] <= 1 << 40 and all(v in (0, 1) for v in w[F:F + 16]))
+            and (w[T + 32] == 0 or 36 <= w[T + 32] <= 64) and 0 <= w[T + 33] <= 1 << 40 and all(v in (0, 1) for v in w[F:F + 15]))
 
 
 rng = random.Random(61)
@@ -47,7 +47,7 @@ for (w, asked), (good, *_, data) in zip(words, program.batch([], cases, both=Tru
         c = dict(zip(KEYS, struct.unpack_from("<21q", data)))
         assert [c[k] for k in ("api_version", "driver_version", "vendor", "device", "driver_id", "name_len")] == w[1:6] + [w[8]]
         assert [c[k] for k in KEYS[6:16]] == [min(v, 65535) if i == 3 else v for i, v in enumerate(w[N:N + 10])] and [c["timestamp_bits"], c["timestamp_ns_1024"]] == w[T + 32:T + 34]
-        assert [c["is_cpu_device"], c["dual_src_blend"], c["validation"]] == [w[F], w[F + 3], w[F + 15]] and data[168:184] == struct.pack("<2q", *w[6:8])
+        assert [c["is_cpu_device"], c["dual_src_blend"], c["validation"]] == [w[F], w[F + 3], w[F + 14]] and data[168:184] == struct.pack("<2q", *w[6:8])
         name = struct.pack("<8q", *w[W["CAPS_NAME"]:][:8])[:w[8]]
         assert data[184:] == bytes(b if b >= 32 and b != 127 else 63 for b in name)
 

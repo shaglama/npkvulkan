@@ -1,0 +1,93 @@
+mod:driver_link;
+
+// What the parts of a context share: the driver, the handles of all that it has, who uses what, and commands that wait for the next call.
+use "../../../nitpick/lib/nbridge.npk".*;
+use "../bridge/driver_supervisor.npk".*;
+use "../bridge/shm_arena.npk".*;
+use "../bridge/telemetry_fault.npk".*;
+use "../contracts/handles.npk".*;
+use "../contracts/types_limits.npk".*;
+use "../contracts/wire_opcodes.npk".*;
+use "../encode/cmd_stream.npk".*;
+use "../sync_graph/hazard_tracker.npk".*;
+
+pub struct:DriverLink = {
+    DriverSupervisor:driver;
+    HandleTable:things;
+    ResourceStateTable:states;
+    CmdEncoder:now;                     // what has to be done before the next frame, and is no part of one: it goes with whatever call comes first
+    int64:destroys;                     // how many of these commands destroy something
+    int64:timeline;                     // the last value that a call was given
+};
+pub func:driver_link = DriverLink(move DriverSupervisor:d, int64:seed) never fails {
+    pass DriverLink{ driver: move(d), things: raw handle_table(seed =>! uint32), states: raw state_table(), now: raw cmd_encoder(), destroys: 0i64, timeline: 0i64 };
+};
+
+// A new handle as it goes over the wire, or 0 when there are 65,536.
+pub func:link_handle = int64(DriverLink->:l, HandleKind:kind) never fails {
+    GpuHandle:h = raw new_handle(@l.things, kind);
+    pass (raw pack_handle(h.slot, h.gen));
+};
+pub func:link_has = bool(DriverLink->:l, int64:handle, HandleKind:kind) never fails { GpuHandle:h = raw unpack_handle(handle); pass (raw is_live(@l.things, h.slot, h.gen, kind)); };
+// It never came to be, or the driver has forgotten it by itself.
+pub func:link_drop = NIL(DriverLink->:l, int64:handle, HandleKind:kind) never fails { GpuHandle:h = raw unpack_handle(handle); discard(raw drop_handle(@l.things, h.slot, h.gen, kind)); pass NIL; };
+pub func:link_track = NIL(DriverLink->:l, int64:handle, int64:levels) never fails { GpuHandle:h = raw unpack_handle(handle); drop track(@l.states, h.slot, h.gen, levels); pass NIL; };
+pub func:link_hand_over = NIL(DriverLink->:l, int64:handle, int64:stages, int64:layout) never fails {
+    GpuHandle:h = raw unpack_handle(handle);
+    drop hand_over(@l.states, h.slot, h.gen, stages, layout);
+    pass NIL;
+};
+
+// The driver is told to destroy it, and its place is free.
+pub func:link_destroy = NIL(DriverLink->:l, int64:handle, HandleKind:kind) never fails {
+    if (raw begin_cmd(@l.now, OP_DESTROY, 1i64)) { drop put(@l.now, handle); }
+    l.destroys = l.destroys + 1i64;
+    drop link_drop(l, handle, kind);
+    pass NIL;
+};
+
+pub func:error_of = Error(int64:code) never fails {
+    pick (code) { (R_OUT_OF_MEMORY) { pass EVkOutOfMemory; }, (R_UNSUPPORTED) { pass EVkUnsupported; }, (R_DEVICE_LOST) { pass EVkDeviceLost; }, (*) { pass EVkFailed; } }
+};
+
+// Sends what waits. An answer that a command asked for has to be read before the next call.
+pub async func:send_now = CallEnd(DriverLink->:l, int64:within_ms) {
+    if ((raw is_lost(@l.driver))) { fail EVkContextLost; }
+    if (l.now.words.count == 0i64) { pass CallEnd{ value: l.driver.completed, code: 0i64, command: -1i64 }; }
+    if (!(raw encoder_is_good(@l.now))) { drop give_up_driver(@l.driver, VkFault.Refused); fail EVkBadUse; }
+    Result<CallEnd>:r = await vk_call(@l.driver, @l.now, 0i64, within_ms);
+    drop reset_encoder(@l.now);
+    l.destroys = 0i64;
+    pass (relay r);
+};
+// Before something new gets a handle: the place that it gets may be that of something that the driver has to destroy first.
+pub async func:before_new = NIL(DriverLink->:l) {
+    if (l.destroys == 0i64) { pass NIL; }
+    CallEnd:e = relay (await send_now(l, l.driver.deadlines.call_ms));
+    if (e.code != 0i64) { drop give_up_driver(@l.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+    pass NIL;
+};
+// The same when the last command makes something new: `handle` is nobody's again when that fails.
+pub async func:send_new = NIL(DriverLink->:l, int64:handle, HandleKind:kind, int64:within_ms) {
+    Result<CallEnd>:r = await send_now(l, within_ms);
+    if (r.is_error) { drop link_drop(l, handle, kind); fail r.err; }
+    if (r.value.code != 0i64) { drop link_drop(l, handle, kind); Error:why = raw error_of(r.value.code); fail why; }
+    pass NIL;
+};
+
+// What the driver has said must be possible: if it isn't, nothing of it can be believed.
+pub func:nonsense = NIL(DriverLink->:l) { drop give_up_driver(@l.driver, VkFault.Nonsense); fail EDriverProtocol; };
+
+// Until the GPU is done with this value. The driver waits for a tenth of a second at a time; a GPU that needs more than `call_ms` hangs.
+pub async func:wait_until = NIL(DriverLink->:l, int64:value) {
+    int64:give_up = (mono_now()) + (1000000i64 * l.driver.deadlines.call_ms);
+    while (l.driver.completed < value) unbounded {
+        CallEnd:e = relay (await vk_wait(@l.driver, value));
+        if ((e.code != 0i64) && (e.code != R_TIMEOUT)) { drop give_up_driver(@l.driver, VkFault.Failed); Error:why = raw error_of(e.code); fail why; }
+        if ((e.code == R_TIMEOUT) && ((mono_now()) > give_up)) { drop give_up_driver(@l.driver, VkFault.Hung); fail EVkDeviceLost; }
+    }
+    pass NIL;
+};
+
+// Room for the answer to the command that is written next.
+pub func:reply_for = int64(DriverLink->:l, int64:words) never fails { pass (raw reply_slice(@l.driver.slab, words)); };
