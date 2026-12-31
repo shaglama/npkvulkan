@@ -89,7 +89,7 @@ for data in pictures[1:]:
     assert off.max() <= 2.01 and (off > 1.01).mean() < 0.01, (off.max(), (off > 1.01).mean(), np.argwhere(off > 2.01)[:5])
 
 # --- Bytes that go there and come back, and what comes and goes (AT-VK-18)
-jobs = [("uploads", n) for n in range(6)] + [("sums", 0), ("helpers", 0), ("helpers", 1)] + [("churn", n) for n in range(16)]
+jobs = [("uploads", n) for n in range(8)] + [("sums", 0), ("helpers", 0), ("helpers", 1)] + [("churn", n) for n in range(16)]
 with ThreadPoolExecutor(6) as pool:
     answers = list(pool.map(lambda j: run(*j, level="O0" if j[1] == 0 else "O2").decode().splitlines(), jobs))
 for (mode, _), lines in zip(jobs, answers):

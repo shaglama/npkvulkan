@@ -150,7 +150,7 @@ for (row, rows, room), (n, by_cpu) in zip(asked, zip(*[iter(words(data))] * 2), 
 assert words(data)[1::2] == (1, 0, 0, 0)
 
 # --- Layouts, and what is pushed
-bindings = [(0, 2, 1), (5, 3, 16), (31, 5, 17), (5, 2, 1), (32, 2, 1), (-1, 2, 1), (6, 6, 1), (6, 0, 1), (6, 1, 0)]
+bindings = [(0, 2, 1), (5, 3, 16), (31, 5, 17), (5, 2, 1), (32, 2, 1), (-1, 2, 1), (6, 7, 1), (6, 0, 1), (6, 1, 0)]
 good = [(0, 2), (5, 3), (31, 5)]
 for pushed, fits in [(good, 1), (good[::-1], 1), (good[:2], 0), ([*good[:2], good[1]], 0), ([*good[:2], (31, 4)], 0), ([*good[:2], (30, 5)], 0), ([*good[:2], (40, 5)], 0), ([*good, (1, 2)], 0)]:
     data = packed(bindings) + b"".join(struct.pack("<2q", *p) for p in pushed)

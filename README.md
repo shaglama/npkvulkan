@@ -84,7 +84,7 @@ A window of the X server is `vk_surface_x11`, and everything else stays the same
 | :--- | :--- |
 | The context | `vk_init`, `init_desc`, `vk_shutdown`, `vk_is_lost`, `vk_next_seed`, `vk_driver_pid`, `vk_counters`, `vk_time_frames`, `vk_gpu_time` |
 | Things | `vk_create_buffer`, `vk_create_image`, `vk_create_sampler`, `vk_create_ycbcr_sampler`, `vk_create_layout`, `vk_create_pipeline`, `vk_create_compute_pipeline`, `vk_warm_pipelines`, `vk_flush_pipeline_cache`, `vk_destroy_buffer`, `vk_destroy_image`, `vk_destroy_pipeline` |
-| Uploads | `vk_upload_image_region`, `vk_upload_plane`, `vk_upload_buffer`, `vk_stage` for what shaders read in place, `vk_frame_block` and `vk_frame_buffer` for set 0, `vk_image_place` for the table of images |
+| Uploads | `vk_clear_image`, `vk_upload_image_region`, `vk_upload_plane`, `vk_upload_buffer`, `vk_stage` for what shaders read in place, `vk_frame_block` and `vk_frame_buffer` for set 0, `vk_image_place` for the table of images |
 | Frames | `vk_begin_frame`, `vk_submit_and_present`, `vk_cancel_frame`, `vk_begin_work`, `vk_submit_work`, `vk_wait_for`, `vk_timeline_reached` |
 | Passes | `add_graphics_pass`, `add_compute_pass`, `add_transfer_pass`, `pass_samples`, `pass_uses_buffer`, `pass_copies_from`, `pass_copies_to`, `pass_uses`, `end_pass`, `leave_image`, `transient_image`, `graph_push_descriptors`, `graph_copy_image` |
 | Commands | `cmd_viewport`, `cmd_bind_pipeline`, `cmd_push_constants`, `cmd_bind_frame`, `cmd_bind_vertices`, `cmd_bind_index`, `cmd_draw`, `cmd_draw_indexed_instanced`, `cmd_dispatch`, `cmd_copy_buffer`, `cmd_copy_to_image`, `cmd_copy_from_image`, `cmd_clear_image` |
@@ -124,7 +124,7 @@ Everything runs on Mesa's `lavapipe`, a Vulkan device on the CPU, and under Khro
 | | |
 | :--- | :--- |
 | The scene | Within 1 of 255 of what its description gives by formula, the same bytes at `-O0` and `-O2` and with Vulkan 1.3 |
-| Uploads | 2,400 rectangles in any order, by both ways, are what a model in plain memory says |
+| Uploads | 3,200 rectangles in any order, by both ways, and images that are cleared in between, are what a model in plain memory says |
 | Barriers | 90,000 uses of buffers and images, and 28,000 passes of random graphs, played through by Vulkan's rules for each stage alone: never one too few, and never one more for a single thing |
 | Windows | What the X server has in a window is what was drawn, through sizes that change; a window that goes first costs only its surface |
 | Images for others | Another mapping of the same file has the same pixels |

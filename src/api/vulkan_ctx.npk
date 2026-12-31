@@ -57,7 +57,8 @@ fixed ThingInfo:NO_INFO = ThingInfo{ bytes: 0i64, slab: -1i64, block: NO_BLOCK, 
 
 // Pixels, or bytes, that are in the ring and wait for the next frame.
 #[derive(Copy)]
-struct:PendingCopy = { int64:thing; bool:is_image; int64:from; int64:place; int64:plane; int64:level; int64:x; int64:y; int64:width; int64:height; };
+struct:PendingCopy = { int64:thing; bool:is_image; int64:from;      // the buffer that they are in, or 0: the image is cleared
+                        int64:place; int64:plane; int64:level; int64:x; int64:y; int64:width; int64:height; };
 
 #[derive(Copy)]
 pub enum:SurfaceKind = { Window; Shared; Offscreen; };          // of the X server, or of nobody; images that somebody else shows; a plain image
@@ -562,6 +563,19 @@ pub async func:vk_upload_image_region = NIL(VulkanContext->:c, VkImageId:image, 
     }
     pass NIL;
 };
+// Nothing is in the image, before whatever is uploaded after this. Colours are 0 then, and alpha, too.
+pub async func:vk_clear_image = NIL(VulkanContext->:c, VkImageId:image) {
+    relay alive(c);
+    if (!(raw is_live(@c.link.things, image.slot, image.gen, HandleKind.Image))) { fail EVkBadUse; }
+    int64:place = image.slot => int64;
+    ThingInfo:t = c.infos[place];
+    if ((t.levels != 1i64) || ((t.usage & IMAGE_COPY_TO) == 0i64) || ((raw format_bytes(t.format)) == 0i64)) { fail EVkBadUse; }
+    int64:handle = raw image_handle(image);
+    drop forget_copies(c, handle);
+    drop list_push(@c.copies, PendingCopy{ thing: handle, is_image: true, from: 0i64, place: 0i64, plane: 0i64, level: 0i64, x: 0i64, y: 0i64, width: t.width, height: t.height });
+    c.infos[place].copies = 1i64;
+    pass NIL;
+};
 // All of one of the two planes (1 or 2) of an image of video, rows of it `stride` bytes apart.
 pub async func:vk_upload_plane = NIL(VulkanContext->:c, VkImageId:image, int64:plane, fixed uint8[]:bytes, int64:stride) {
     relay alive(c);
@@ -638,7 +652,7 @@ func:encode_copies = NIL(VulkanContext->:c) never fails {
         k = 0i64;
         while (k < i) decreases (i - k) { near = (near || ((c.copies[k].thing == p.thing) && (c.copies[k].level == p.level))); first = (first || (raw overlap(c.copies[k], p))); k = k + 1i64; }
         if (first || (!near)) {
-            Sync2Barrier:b = raw use_resource(@c.link.states, h.slot, h.gen, p.level, STAGE_COPY, ACCESS_COPY_WRITE, is (p.is_image) : LAYOUT_COPY_TO : LAYOUT_UNDEFINED, false);
+            Sync2Barrier:b = raw use_resource(@c.link.states, h.slot, h.gen, p.level, is (p.from == 0i64) : STAGE_CLEAR : STAGE_COPY, ACCESS_COPY_WRITE, is (p.is_image) : LAYOUT_COPY_TO : LAYOUT_UNDEFINED, false);
             if (b.needed) {
                 ImageBarrier[1]:m = [ImageBarrier{ image: p.thing, before_stages: b.before_stages, before_access: b.before_access, after_stages: b.after_stages, after_access: b.after_access,
                                                    before_layout: b.before_layout, after_layout: b.after_layout, level: p.level, levels: 1i64 }];
@@ -646,7 +660,8 @@ func:encode_copies = NIL(VulkanContext->:c) never fails {
                 drop cmd_pipeline_barrier2(@c.out, m[0i64...(is (p.is_image) : 1i64 : 0i64)], u[0i64...(is (p.is_image) : 0i64 : 1i64)]);
             }
         }
-        if (p.plane > 0i64) { drop cmd_copy_to_plane(@c.out, p.from, p.place, p.width, p.thing, ImagePart{ level: p.plane, x: p.x, y: p.y, width: p.width, height: p.height }); }
+        if (p.from == 0i64) { uint32[4]:nothing = []; drop cmd_clear_image(@c.out, p.thing, nothing); }
+        else if (p.plane > 0i64) { drop cmd_copy_to_plane(@c.out, p.from, p.place, p.width, p.thing, ImagePart{ level: p.plane, x: p.x, y: p.y, width: p.width, height: p.height }); }
         else if (p.is_image) { drop cmd_copy_to_image(@c.out, p.from, p.place, p.width, p.thing, ImagePart{ level: p.level, x: p.x, y: p.y, width: p.width, height: p.height }); }
         else { drop cmd_copy_buffer(@c.out, p.from, p.place, p.thing, p.x, p.width); }
         i = i + 1i64;

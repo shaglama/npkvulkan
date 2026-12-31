@@ -275,6 +275,7 @@ vk_image_place(ctx, image)               -> its number in the table of images
 vk_create_pipeline(ctx, desc)            vk_create_compute_pipeline          vk_warm_pipelines(ctx, descs[], first, count)     (outside a frame)
 vk_flush_pipeline_cache(ctx)
 vk_upload_image_region(ctx, image, level, x, y, width, height, bytes, stride)           vk_upload_buffer(ctx, buffer, offset, bytes)
+vk_clear_image(ctx, image)                                                             nothing is in it, before what is uploaded after this
 vk_stage(ctx, bytes, align)              -> Staged { buffer, offset, bytes }            bytes that shaders read in place, for one frame
 vk_frame_block(ctx, bytes)               -> offset for cmd_bind_frame                   the numbers of set 0, binding 0; frame_blocks of them a frame
 vk_surface_x11(ctx, window_xid, width, height, newest)   vk_surface_dmabuf(ctx, constraints, width, height)   vk_surface_offscreen(ctx, width, height)

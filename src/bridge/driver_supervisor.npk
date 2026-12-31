@@ -326,7 +326,11 @@ pub async func:vk_wait = CallEnd(DriverSupervisor->:s, int64:least) {
     Result<int64>:r = await vkdrv_poll_timeline(@s.bridge, least, raw ms(s.deadlines.call_ms));
     s.calls = s.calls + 1i64;
     s.wire_ns = s.wire_ns + ((mono_now()) - began);
-    pass (relay finish_call(s, move(r), 0i64, 0i64));
+    // No commands went along, so what they say about the shared memory still holds
+    SharedGpuSlab:kept = s.slab;
+    CallEnd:e = relay finish_call(s, move(r), 0i64, 0i64);
+    s.slab = kept;
+    pass e;
 };
 
 // Commands and what is to be shown when they are done.

@@ -331,6 +331,14 @@ async func:uploads = NIL(VulkanContext->:c, int64:seed, int64:rounds) {
                 r = r + 1i64;
             }
         }
+        if ((raw roll(@d, 20i64)) == 0i64) {
+            k = raw roll(@d, n);
+            relay (await vk_clear_image(c, m[k]));
+            int64:q = 0i64;
+            while (q < model[k].len) decreases (model[k].len - q) { model[k][q] = 0u8; q = q + 1i64; }
+        }
+        // What is staged survives waiting for the GPU
+        if ((raw roll(@d, 15i64)) == 0i64) { relay (await vk_wait_for(c, c.link.timeline)); }
         if ((raw roll(@d, 7i64)) == 0i64) {
             // A frame that looks at one of them, or that has nothing in it
             relay (await vk_begin_work(c));
